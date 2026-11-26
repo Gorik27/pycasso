@@ -10,11 +10,11 @@
 
 **Blocked by:** None (can start immediately).
 
-**Status:** ready-for-agent
+**Status:** done (2026-11-26)
 
-- [ ] Esc: JSON не создан/не изменён, `get_position()`/`xy`/fontsize всех артистов равны значениям до открытия редактора (проверка в том же процессе).
-- [ ] Крестик окна: поведение идентично Esc (JSON не пишется, состояние возвращено).
-- [ ] Enter: JSON записан, позиции применены — как при текущем закрытии с сохранением.
-- [ ] Автозакрытие по `_PYCASSO_AUTOCLOSE_MS` равноценно Enter (JSON пишется) — обновлены существующие тесты, где закрытие означало сохранение.
-- [ ] Тест синтетикой Tk (`event_generate('<Escape>')`, `'<Return>'`) в стиле `tests/test_bare_editor_escape.py`, чтение JSON — `encoding='utf-8'`.
-- [ ] Ручной прогон `example.py` с `MPLBACKEND=Agg`: Esc → файл `*.json` не появился; Enter → появился.
+- [x] Esc: JSON не создан/не изменён, `get_position()`/`xy`/fontsize всех артистов равны значениям до открытия редактора (проверка в том же процессе).
+- [x] Крестик окна: поведение идентично Esc (JSON не пишется, состояние возвращено).
+- [x] Enter: JSON записан, позиции применены — как при текущем закрытии с сохранением.
+- [x] Автозакрытие по `_PYCASSO_AUTOCLOSE_MS` равноценно Enter (JSON пишется) — обновлены существующие тесты, где закрытие означало сохранение.
+- [x] Тест синтетикой Tk (`event_generate('<Escape>')`, `'<Return>'`) в стиле `tests/test_bare_editor_escape.py`, чтение JSON — `encoding='utf-8'`.
+- [ ] ручной прогон `example.py` с `MPLBACKEND=Agg`: Esc → файл `*.json` не появился; Enter → появился (не выполнен — нет человека; покрыто синтетикой в `tests/test_bare_editor_escape.py`, раунды C/A-D).

@@ -24,8 +24,9 @@
    через `pycasso.text()` / `pycasso.annotate()` → `pycasso.interactive()`
    → открывается окно редактора; подписи перетаскиваются мышью, у
    аннотаций со стрелкой (задан `arrowprops`) перетаскивается и **кончик
-   стрелки** (точка `xy`). Закрытие окна (крестик **или Esc**) сохраняет
-   позиции в `plot1.json`.
+   стрелки** (точка `xy`). Закрытие окна: **Enter** (или автозакрытие)
+   сохраняет позиции в `plot1.json`, **Esc и крестик — отмена без записи**
+   (состояние возвращается к моменту открытия редактора, см. §15).
 2. Повторные запуски: строка `pycasso.interactive()` закомментирована —
    картинка строится сразу по сохранённым позициям, дальше обычные
    `savefig()` в исходном dpi.
@@ -578,8 +579,10 @@ Qt-теста; нет matplotlib_inline — `test_inline_backend`. Код воз
   `.scratch/keyboard-history/issues/01-…md`, см. §14).
 - Нужен Tk (реальное окно редактора/TkAgg; тесты закрывают его сами —
   автозакрытие или синтетика Esc): `test_bare_editor_geom`,
-  `test_bare_editor_drag`, `test_bare_editor_escape` (Esc на canvas и
-  на root), `test_figure_and_ax` (figure(num=...), ax=),
+  `test_bare_editor_drag`, `test_bare_editor_escape` (четыре раунда:
+  Esc на canvas и на root — отмена, Enter — сохранение, «крестик» через
+  вызов команды WM_DELETE_WINDOW — отмена; тикет 02 keyboard-history,
+  см. §15), `test_figure_and_ax` (figure(num=...), ax=),
   `test_figure_dpi500` (вписывание в экран), `test_oversized_fig`,
   `test_fallback_backend` (запасной путь switch_backend + восстановление
   геометрии; открывает TkAgg-окно — то есть НЕ «без GUI», вопреки ранним
@@ -827,3 +830,55 @@ pyplot-ветку, где автозакрытия нет, и процесс ж�
 история, согласованность json с undo-состоянием после close_event.
 Прогон `example.py` с `_PYCASSO_AUTOCLOSE_MS` при пустой истории —
 без исключений (2026-11-26, MPLBACKEND=Agg). Статус: 17/17 PASS.
+
+## 15. Esc — отмена, Enter — сохранение, крестик — отмена (тикет 02 keyboard-history)
+
+Постановка: `.scratch/keyboard-history/issues/02-esc-enter-close-bare-editor.md`.
+Новая семантика закрытия bare-редактора (`pycasso/__init__.py`,
+`_run_bare_editor`; pyplot-ветка и subprocess-редактор — НЕ тронуты,
+там Esc/крестик по-прежнему сохраняют):
+
+- **Enter — выход с сохранением** (`_save_positions`, json как раньше);
+  **Esc и крестик окна — отмена**: json не пишется, а состояние всех
+  редактируемых артистов возвращается к моменту открытия редактора.
+- Атомарность через снимок на входе: `_snapshot_annotations()` берёт с
+  каждого артиста позицию `get_position()`, `ann.xy` (если есть
+  `arrow_patch`; кончик — с защитой try/except для экзотических
+  `xycoords`), `get_fontsize()`, `_pycasso_scale` (или его отсутствие),
+  `_pycasso_tip_pinned`, `annotation_clip` (только у Annotation — у
+  `Text` этого метода НЕТ, первая версия падала с AttributeError и
+  роняла bare-редактор в запасной путь; проверять через
+  `hasattr`). `_restore_annotation_snapshot()` возвращает всё это при
+  отмене: без восстановления правки «протекли» бы в последующий
+  `savefig()` того же процесса. Пикселей в снимке нет — только
+  координаты вызова (правило §7.8).
+- Клавиатура — `bind_all` на root (уровень приложения, как у Esc в
+  §6.6): `<Escape>` → `on_close(save=False)`, `<Return>` и
+  `<KP_Enter>` (Enter на цифровой клавиатуре) → `on_close(save=True)`,
+  оба с `'break'`. Крестик — `protocol("WM_DELETE_WINDOW", lambda:
+  on_close(save=False))` на root и всех Toplevel. `on_close(save=...)`
+  по-прежнему защищён флагом `closed` — повторные Esc/Enter/крестик
+  безвредны.
+- Автозакрытие `_PYCASSO_AUTOCLOSE_MS` эквивалентно Enter
+  (`on_close(save=True)`) — иначе все автотесты, где закрытие =
+  запись json, потеряли бы проверку записи. Поэтому тесты с
+  автозакрытием (`test_bare_editor_geom`, `test_bare_editor_drag`,
+  `test_figure_*`, `test_oversized_fig`, `test_inline_backend`) НЕ
+  менялись.
+- Undo-стек очищается при выходе из редактора (`_editor_history.reset()`
+  после `root.destroy()`; при входе он и так сбрасывался, §14).
+
+Тест — `tests/test_bare_editor_escape.py` (переписан): 4 раунда
+(Esc на canvas, Esc на root, Enter на root, «крестик» — вызов
+зарегистрированной команды `wm protocol … WM_DELETE_WINDOW` через
+`root.tk.call`) + повторная сессия в том же процессе; внутри окна
+выполняется синтетический drag (mpl `MouseEvent` через
+`canvas.callbacks.process`), поэтому проверяется и восстановление
+позиции/`xy`/fontsize, и ненулевое смещение в json при Enter.
+Прогнаны также все зависимые тесты (geom, drag, undo_redo,
+json_size_persistence, selection_resize, arrow_tip) — PASS
+(2026-11-26, Windows, mpl 3.10.8). `test_backend_detection` из
+DSH-песочницы не запускается — известное ограничение среды (§8,
+`tempfile.mkdtemp`); полный раннер прогнать в обычном терминале.
+Ручной прогон `example.py` (Esc → json нет; Enter → json есть) не
+выполнялся — единственный незакрытый пункт критериев приёмки.

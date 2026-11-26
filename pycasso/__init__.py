@@ -7,8 +7,9 @@ pycasso — интерактивное редактирование подпис
     pycasso.text(...) / pycasso.annotate(...)   # подписи для правки
     pycasso.interactive()
     plt.show()
-открывается окно редактора: подписи перетаскиваются мышью, закрытие окна
-(крестик или Esc) сохраняет позиции в plotname.json. У аннотаций со
+открывается окно редактора: подписи перетаскиваются мышью, Enter
+(или автозакрытие) сохраняет позиции в plotname.json, Esc и крестик —
+отмена без записи (состояние возвращается к моменту открытия). У аннотаций со
 стрелкой (annotate с arrowprops) мышью двигается и кончик стрелки —
 хвататься курсором надо рядом с остриём.
 
@@ -1908,9 +1909,12 @@ def _run_bare_editor():
     уменьшенный аналог финального рендера (все пропорции совпадают),
     а исходные dpi/размер возвращаются после закрытия окна из снимка.
 
-    Выход: крестик в заголовке любого окна ИЛИ клавиша Esc — обе ведут
-    к on_close() (сохранение позиций, отключение drag, выход из mainloop).
-    Esc вешается через bind_all, поэтому срабатывает, где бы ни был фокус.
+    Выход (тикет 02 keyboard-history): **Enter — сохранить и выйти**
+    (json пишется, как при закрытии раньше), **Esc или крестик окна —
+    отмена**: json не пишется, а позиции/кончики/размеры всех артистов
+    возвращаются к состоянию на момент открытия редактора (снимок на
+    входе). Esc вешается через bind_all, поэтому срабатывает, где бы ни
+    был фокус. Автозакрытие _PYCASSO_AUTOCLOSE_MS эквивалентно Enter.
 
     Возвращает True, если окно реально отработало.
     """
@@ -1990,11 +1994,56 @@ def _run_bare_editor():
         canvas.draw_idle()
         windows.append((fig, win, ew, eh, Wf, Hf, dpi_eff))
 
-    root.title("pycasso: перетащите подписи и закройте окно (Esc)")
+    root.title("pycasso: перетащите подписи; Enter — сохранить, Esc — отмена")
 
     # Контроллеры выделения — ДО enable_dragging: их обработчик нажатия
     # должен срабатывать раньше обычного drag (см. _SelectionController).
     controllers = _selection_controllers(figs)
+
+    # Снимок состояния артистов ДО включения drag (тикет 02): выход по
+    # Esc/крестику = отмена — ни одна правка этой сессии не должна
+    # остаться ни в json, ни на артистах (иначе «протечёт» в последующий
+    # savefig() того же процесса). Полная атомарность: восстановление
+    # позиций, кончиков, размеров и сопутствующих атрибутов.
+    def _snapshot_annotations():
+        snaps = []
+        for ann, _k in _state['annotations']:
+            s = {'position': tuple(ann.get_position())}
+            if getattr(ann, 'arrow_patch', None) is not None:
+                try:
+                    s['xy'] = (float(ann.xy[0]), float(ann.xy[1]))
+                except Exception:
+                    pass  # экзотические xycoords — не восстанавливаем кончик
+            s['fontsize'] = float(ann.get_fontsize())
+            s['scale'] = getattr(ann, '_pycasso_scale', None)
+            s['tip_pinned'] = getattr(ann, '_pycasso_tip_pinned', False)
+            if hasattr(ann, 'get_annotation_clip'):
+                # только у Annotation (при drag'е кончика включается
+                # annotation_clip=False — при отмене возвращаем как было)
+                s['annotation_clip'] = ann.get_annotation_clip()
+            snaps.append((ann, s))
+        return snaps
+
+    def _restore_annotation_snapshot(snaps):
+        for ann, s in snaps:
+            try:
+                ann.set_position(s['position'])
+                if 'xy' in s:
+                    ann.xy = s['xy']
+                ann.set_fontsize(s['fontsize'])
+                if s['scale'] is None:
+                    if hasattr(ann, '_pycasso_scale'):
+                        del ann._pycasso_scale
+                else:
+                    ann._pycasso_scale = s['scale']
+                ann._pycasso_tip_pinned = s['tip_pinned']
+                if 'annotation_clip' in s:
+                    ann.set_annotation_clip(s['annotation_clip'])
+            except Exception as e:
+                print(f"[pycasso] Не удалось вернуть исходное состояние "
+                      f"объекта ({type(e).__name__}: {e}).")
+
+    artist_snapshot = _snapshot_annotations()
 
     for ann, _k in _state['annotations']:
         ann.enable_dragging()
@@ -2002,11 +2051,16 @@ def _run_bare_editor():
     closed = [False]
     pending_afters = []  # id after-таймеров, отменяемых при закрытии
 
-    def on_close():
+    def on_close(save=True):
+        """save=True — Enter/автозакрытие (json пишется); save=False —
+        Esc/крестик (отмена: состояние артистов возвращается из снимка)."""
         if closed[0]:
             return
         closed[0] = True
-        _save_positions()
+        if save:
+            _save_positions()
+        else:
+            _restore_annotation_snapshot(artist_snapshot)
         for ann, _k in _state['annotations']:
             ann.disable_dragging()
         # рамки выделения — временные artists: снимаем их при закрытии
@@ -2022,18 +2076,31 @@ def _run_bare_editor():
                 pass
         root.quit()
 
-    root.protocol("WM_DELETE_WINDOW", on_close)
+    # Крестик окна — отмена, как Esc (тикет 02).
+    root.protocol("WM_DELETE_WINDOW", lambda: on_close(save=False))
     for _fig, win, *_ in windows[1:]:
-        win.protocol("WM_DELETE_WINDOW", on_close)
+        win.protocol("WM_DELETE_WINDOW", lambda: on_close(save=False))
 
-    # Выход по Esc: bind_all ловит клавишу на уровне приложения, поэтому
-    # срабатывает, где бы ни был фокус (canvas, toolbar, другое окно).
-    # on_close() защищён флагом closed — повторный Esc/крестик безвредны.
+    # Esc — отмена (без сохранения), Enter — выход с сохранением.
+    # bind_all ловит клавишу на уровне приложения, поэтому срабатывает,
+    # где бы ни был фокус (canvas, toolbar, другое окно).
+    # on_close() защищён флагом closed — повторные Esc/Enter/крестик
+    # безвредны.
     def _on_escape(event=None):
-        on_close()
+        on_close(save=False)
         return 'break'  # не пропускаем событие дальше по цепочке bindtags
 
+    def _on_enter(event=None):
+        on_close(save=True)
+        return 'break'
+
     root.bind_all('<Escape>', _on_escape)
+    root.bind_all('<Return>', _on_enter)
+    root.bind_all('<KP_Enter>', _on_enter)  # Enter на цифровой клавиатуре
+
+    print("[pycasso] Редактор: перетащите подписи (и кончики стрелок), "
+          "выделение рамкой, Ctrl+клик — мультивыделение. "
+          "Enter — сохранить и выйти, Esc/крестик — отмена без сохранения.")
 
     # История действий и Ctrl+Z / Ctrl+Y (тикет 01 keyboard-history).
     # bind_all — уровень приложения, как у Esc: срабатывает при любом фокусе.
@@ -2075,13 +2142,19 @@ def _run_bare_editor():
 
     pending_afters.append(root.after(500, _check_geometry))
     if _AUTOCLOSE_MS > 0:
-        pending_afters.append(root.after(int(_AUTOCLOSE_MS), on_close))
+        # Автозакрытие эквивалентно Enter (сохранение): иначе все
+        # автотесты, где закрытие = запись json, потеряли бы проверку.
+        pending_afters.append(
+            root.after(int(_AUTOCLOSE_MS), lambda: on_close(save=True)))
 
     root.mainloop()
     try:
         root.destroy()
     except Exception:
         pass
+
+    # История undo/redo не переживает окно редактора (тикет 02).
+    _editor_history.reset()
 
     # Возвращаем фигурам canvas ИСХОДНОГО backend (он не переключался):
     # последующие plt.show()/сохранение картинки работают как обычно.
@@ -2108,8 +2181,12 @@ def interactive(show_now=False):
        dpi и размер возвращаются после закрытия. Backend pyplot при этом
        не переключается вовсе. subprocess не используется, поэтому в Spyder
        всё работает без изменения его настроек. После закрытия окна (крестик
-       или клавиша Esc) позиции сохраняются в json, а фигуре возвращается
-       canvas исходного backend'а.
+       или клавиша Esc) — ОТМЕНА (только bare-редактор; pyplot-ветка и
+       subprocess-редактор по-прежнему сохраняют): json не пишется,
+       состояние артистов возвращается к моменту открытия редактора.
+       Enter — сохранение (автозакрытие _PYCASSO_AUTOCLOSE_MS
+       равнозначно Enter); фигуре в любом случае возвращается canvas
+       исходного backend'а.
 
     2. Если Tk недоступен — запасной путь: переключение backend'а на
        интерактивный в текущем процессе (plt.switch_backend), окно
