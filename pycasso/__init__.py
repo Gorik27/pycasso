@@ -151,6 +151,9 @@ class _Draggable:
         # press: ('text', (x0, y0), xp, yp) — тянем текст (позицию артиста);
         #        ('tip', (x0, y0), (xp, yp)) — тянем кончик стрелки (ann.xy).
         self.press = None
+        # Снимок «до» для истории (undo/redo): берётся при захвате,
+        # попадает в стек при отпускании кнопки — см. _EditorHistory.
+        self._hist_before = None
         canvas = ann.figure.canvas
         self.cids = [
             canvas.mpl_connect('button_press_event', self._on_press),
@@ -228,6 +231,7 @@ class _Draggable:
                         except Exception:
                             pass
                         self.press = ('tip', tuple(self.ann.xy), target)
+                        self._hist_before = _hist_state(self.ann)
                         return
         # 2) Текст (клик по тексту или по телу стрелки — как раньше).
         contains, _ = self.ann.contains(event)
@@ -237,6 +241,7 @@ class _Draggable:
         if xd is None or yd is None:
             return
         self.press = ('text', self.ann.get_position(), xd, yd)
+        self._hist_before = _hist_state(self.ann)
 
     def _on_motion(self, event):
         if _selection_suppress[0]:
@@ -264,11 +269,18 @@ class _Draggable:
         self.ann.figure.canvas.draw_idle()
 
     def _on_release(self, event):
+        # Завершилась операция drag: действие попадает в историю undo/redo
+        # целиком (промежуточные motion не дробятся). Если состояния не
+        # изменилось (клик без движения), push ничего не запишет.
+        if self._hist_before is not None:
+            _editor_history.push([(self.ann, self._hist_before)])
+            self._hist_before = None
         self.press = None
 
     def disconnect(self):
         for cid in self.cids:
             self.ann.figure.canvas.mpl_disconnect(cid)
+        self._hist_before = None
 
 
 # ---------------------------------------------------------------------------
@@ -296,6 +308,158 @@ _SEL_HANDLE_SIZE = 10.0   # размер квадратного маркера, 
 # Пока True, обычный per-артистный _Draggable не реагирует на события:
 # нажатие захвачено выделением (групповое перемещение или масштабирование).
 _selection_suppress = [False]
+
+
+# ---------------------------------------------------------------------------
+# История действий редактора: Ctrl+Z (undo) / Ctrl+Y (redo).
+# Тикет .scratch/keyboard-history/issues/01-undo-redo-bare-editor.md.
+#
+# «Действие» — одна завершённая операция редактирования: drag текста или
+# кончика стрелки (от нажатия до отпускания кнопки), групповое перемещение
+# или масштабирование выделения. Снимок «до» берётся в момент захвата
+# (press), «после» — при отпускании (release); промежуточные motion-события
+# в историю не пишутся — действие не дробится.
+#
+# Состояние артиста — только его СОБСТВЕННЫЕ атрибуты: позиция текста в
+# координатах вызова (get_position), позиция кончика ann.xy (в xycoords,
+# если он был закреплён — с флагом _pycasso_tip_pinned) и накопленный
+# коэффициент размера _pycasso_scale. Те же инварианты, что при
+# сохранении/восстановлении из json (§4 AGENTS.md): никаких пересчётов
+# в пиксели, отмена возвращает фактические атрибуты артиста
+# (set_position / xy / set_fontsize = base_fontsize × коэффициент).
+# Новое действие после undo отрезает «красную» часть стека.
+# ---------------------------------------------------------------------------
+
+def _hist_state(art):
+    """Снимок состояния артиста для истории: (позиция текста, xy кончика
+    или None, кончик закреплён, коэффициент размера)."""
+    pos = tuple(float(v) for v in art.get_position())
+    tip, pinned = None, False
+    if getattr(art, 'arrow_patch', None) is not None:
+        try:
+            tip = tuple(float(v) for v in art.xy)
+            pinned = bool(getattr(art, '_pycasso_tip_pinned', False))
+        except Exception:
+            tip = None
+    scale = float(getattr(art, '_pycasso_scale', 1.0))
+    return (pos, tip, pinned, scale)
+
+
+def _hist_equal(a, b):
+    """Сравнение двух _hist_state с точностью до машинного эпсилона."""
+    for u, v in zip(a[0], b[0]):
+        if abs(u - v) > 1e-12:
+            return False
+    if a[2] != b[2] or abs(a[3] - b[3]) > 1e-12:
+        return False
+    if (a[1] is None) != (b[1] is None):
+        return False
+    if a[1] is None:
+        return True
+    return all(abs(u - v) <= 1e-12 for u, v in zip(a[1], b[1]))
+
+
+def _hist_apply(art, st):
+    """Вернуть артисту состояние st из истории (undo/redo)."""
+    pos, tip, pinned, scale = st
+    try:
+        art.set_position((float(pos[0]), float(pos[1])))
+    except Exception:
+        pass
+    if tip is not None and getattr(art, 'arrow_patch', None) is not None:
+        try:
+            art.xy = (float(tip[0]), float(tip[1]))
+            art._pycasso_tip_pinned = pinned
+        except Exception:
+            pass
+    art._pycasso_scale = scale
+    # Размер — по правилу json: базовый fontsize вызова × коэффициент
+    # (без клампов — как при восстановлении из json; в историю
+    # коэффициенты попадают только от реально применившихся правок).
+    base_fs = getattr(art, '_pycasso_base_fontsize', None)
+    if base_fs is not None:
+        try:
+            art.set_fontsize(float(base_fs) * scale)
+        except Exception:
+            pass
+
+
+def _history_refresh():
+    """После undo/redo: синхронизировать рамки выделения с новыми
+    положениями артистов и перерисовать фигуры."""
+    figs = []
+    for ann, _k in _state['annotations']:
+        f = getattr(ann, 'figure', None)
+        if f is not None and all(f is not g for g in figs):
+            figs.append(f)
+    for f in figs:
+        c = getattr(f, '_pycasso_selection', None)
+        if c is not None:
+            try:
+                c._sync_all()
+                c._refresh_frames()
+            except Exception:
+                pass
+        try:
+            f.canvas.draw_idle()
+        except Exception:
+            pass
+
+
+class _EditorHistory:
+    """Стек undo/redo на одну сессию редактора (весь стек, не один шаг).
+
+    Действие — список [(артист, состояние_до, состояние_после)]: отмена
+    мультивыделения откатывается как ОДНО действие.
+    """
+
+    def __init__(self):
+        self.undo_stack = []
+        self.redo_stack = []
+
+    def reset(self):
+        """Новая сессия редактора: история не переживает закрытие окна."""
+        self.undo_stack = []
+        self.redo_stack = []
+
+    def push(self, before_entries):
+        """Записать завершившуюся операцию. before_entries — список
+        (артист, состояние_до). Действие попадает в историю, только если
+        хоть одно состояние реально изменилось (клик без движения — не
+        действие). Новое действие отрезает redo-стек."""
+        action = []
+        for art, before in before_entries:
+            after = _hist_state(art)
+            if not _hist_equal(before, after):
+                action.append((art, before, after))
+        if not action:
+            return False
+        self.undo_stack.append(action)
+        self.redo_stack = []
+        return True
+
+    def undo(self):
+        if not self.undo_stack:
+            return False
+        action = self.undo_stack.pop()
+        for art, before, _after in action:
+            _hist_apply(art, before)
+        self.redo_stack.append(action)
+        _history_refresh()
+        return True
+
+    def redo(self):
+        if not self.redo_stack:
+            return False
+        action = self.redo_stack.pop()
+        for art, _before, after in action:
+            _hist_apply(art, after)
+        self.undo_stack.append(action)
+        _history_refresh()
+        return True
+
+
+_editor_history = _EditorHistory()
 
 
 class _SelectionModel:
@@ -501,6 +665,9 @@ class _SelectionController:
         self.arts = {}   # oid -> артист
         self.frames = {} # oid -> {'rect': patch, 'handles': {corner: patch}}
         self._scale_f_prev = 1.0
+        # Снимок «до» для истории (undo/redo) операций, которыми владеет
+        # контроллер (масштабирование и групповое перемещение).
+        self._hist_before = None
         # метка для тестов (и для очистки рамок из fig.artists)
         self._pycasso_frame_tag = '_pycasso_selection'
 
@@ -597,14 +764,22 @@ class _SelectionController:
         grab = _Draggable.TIP_GRAB_PX ** 2
         return ((event.x - tip[0]) ** 2 + (event.y - tip[1]) ** 2) <= grab
 
+    def _hist_snapshot(self):
+        """Снимок «до» для выделенных артистов (история undo/redo)."""
+        self._hist_before = [(self.arts[oid], _hist_state(self.arts[oid]))
+                             for oid in self.model.selection
+                             if oid in self.arts]
+
     def _on_press(self, event):
         if event.x is None or event.y is None or event.button != 1:
             return
+        self._hist_before = None
         self._sync_all()
         h = self.model.handle_at(event.x, event.y)
         if h is not None:
             self.model.begin_scale(h[0], h[1], event.x, event.y)
             self._scale_f_prev = 1.0
+            self._hist_snapshot()  # масштабирование — действие контроллера
             _selection_suppress[0] = True
         else:
             hit = self.model.hit_object(event.x, event.y)
@@ -615,6 +790,8 @@ class _SelectionController:
             # при мультивыделении перемещение — задача контроллера;
             # одиночный drag оставляем обычному _Draggable
             _selection_suppress[0] = len(self.model.selection) > 1
+            if _selection_suppress[0]:
+                self._hist_snapshot()  # групповое перемещение — тоже действие
         self._refresh_frames()
         self.fig.canvas.draw_idle()
 
@@ -650,6 +827,11 @@ class _SelectionController:
             self._sync_all()
             self._refresh_frames()
             self.fig.canvas.draw_idle()
+        # Завершилась операция контроллера (масштаб/групповое перемещение):
+        # одно действие в историю undo/redo (мультивыделение — одно действие).
+        if self._hist_before is not None:
+            _editor_history.push(self._hist_before)
+            self._hist_before = None
         _selection_suppress[0] = False
 
     def _on_draw(self, event):
@@ -791,6 +973,7 @@ class _SelectionController:
                     pass
         self.frames = {}
         self.model.selection = []
+        self._hist_before = None
         _selection_suppress[0] = False
 
 
@@ -1080,6 +1263,9 @@ def _enable_drag_and_save():
 
     for ann, _ in _state['annotations']:
         ann.enable_dragging()
+
+    # Новая сессия редактора: история undo/redo не переживает окно.
+    _editor_history.reset()
 
     fig = plt.gcf()
     saved = [False]
@@ -1848,6 +2034,23 @@ def _run_bare_editor():
         return 'break'  # не пропускаем событие дальше по цепочке bindtags
 
     root.bind_all('<Escape>', _on_escape)
+
+    # История действий и Ctrl+Z / Ctrl+Y (тикет 01 keyboard-history).
+    # bind_all — уровень приложения, как у Esc: срабатывает при любом фокусе.
+    # Пустая история — безвредна: undo/redo просто ничего не делают.
+    _editor_history.reset()
+
+    def _on_undo(event=None):
+        _editor_history.undo()
+        return 'break'
+
+    def _on_redo(event=None):
+        _editor_history.redo()
+        return 'break'
+
+    root.bind_all('<Control-z>', _on_undo)
+    root.bind_all('<Control-Shift-Z>', _on_redo)  # привычный дубль redo
+    root.bind_all('<Control-y>', _on_redo)
 
     def _check_geometry():
         """Страховка: если окно всё-таки было обрезано/сдвинуто системой,

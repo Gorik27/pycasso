@@ -55,7 +55,7 @@ pycasso_pyplot/            ← ВЕСЬ проект — эта папка, он
 │   └── __init__.py        # вся библиотека, 1321 строка, единственный файл кода
 ├── tests/                 # тесты; вынесены из pycasso/, чтобы пакет оставался чистым
 │   ├── run_all.py         # раннер: сводка PASS/FAIL/SKIP, tmp-папка на тест
-│   └── test_*.py          # 14 тестов (см. раздел 9)
+│   └── test_*.py          # 17 тестов (см. раздел 9)
 ├── example.py             # демо: тексты + аннотации со стрелками
 ├── pyproject.toml         # имя pycasso-pyplot, версия 0.1.0, matplotlib>=3.8
 ├── README.md              # краткая заметка об установке
@@ -560,7 +560,7 @@ Qt-теста; нет matplotlib_inline — `test_inline_backend`. Код воз
 (`python tests\test_arrow_tip.py`) — но его артефакты (`t*.json`)
 появятся в текущем каталоге.
 
-### Состав (16 тестов)
+### Состав (17 тестов)
 
 - Совсем без окон: `test_arrow_tip` (drag кончика + JSON + совместимость
   форматов), `test_backend_detection` (бывш. `test_plta.py`: детекция
@@ -572,7 +572,10 @@ Qt-теста; нет matplotlib_inline — `test_inline_backend`. Код воз
   `test_json_size_persistence` (сохранение/восстановление изменённого
   размера, накопление масштаба между сессиями, дубли `#N`, три старых
   формата JSON — синтетикой на Agg, см. §13; тикет
-  `.scratch/selection-resize/issues/02-…md`).
+  `.scratch/selection-resize/issues/02-…md`),
+  `test_undo_redo` (история действий Ctrl+Z/Ctrl+Y — синтетикой на Agg,
+  undo/redo вызываются напрямую у `pycasso._editor_history`; тикет
+  `.scratch/keyboard-history/issues/01-…md`, см. §14).
 - Нужен Tk (реальное окно редактора/TkAgg; тесты закрывают его сами —
   автозакрытие или синтетика Esc): `test_bare_editor_geom`,
   `test_bare_editor_drag`, `test_bare_editor_escape` (Esc на canvas и
@@ -615,11 +618,11 @@ Qt-теста; нет matplotlib_inline — `test_inline_backend`. Код воз
 
 ### Статус
 
-`PASS 16 / FAIL 0 / SKIP 0` — проверено на реальном рабочем столе
+`PASS 17 / FAIL 0 / SKIP 0` — проверено на реальном рабочем столе
 пользователя 2026-11-26 (Windows, экран 1920×1080; conda-env `pip`:
-Python 3.13.7, matplotlib 3.10.8, Tk 8.6, PyQt6; все 16 тестов через
-`tests/run_all.py`). Историческая сводка из песочницы z.ai (до
-скачивания): 12 тестов под Xvfb + Tk, 2 Qt-теста с
+Python 3.13.7, matplotlib 3.10.8, Tk 8.6, PyQt6; все 17 тестов через
+`tests/run_all.py`, включая `test_undo_redo`). Историческая сводка из
+песочницы z.ai (до скачивания): 12 тестов под Xvfb + Tk, 2 Qt-теста с
 `QT_QPA_PLATFORM=offscreen` (PyQt5, xcb в среде отсутствовал).
 
 ---
@@ -776,3 +779,51 @@ Python 3.13.7, matplotlib 3.10.8, Tk 8.6, PyQt6; все 16 тестов чере
 pyplot-ветку, где автозакрытия нет, и процесс ждёт человека; для
 безлюдного прогона ставить `MPLBACKEND=Agg` (bare-редактор +
 автозакрытие).
+
+## 14. История действий и Ctrl+Z / Ctrl+Y в bare-редакторе (тикет 01 keyboard-history)
+
+Постановка: `.scratch/keyboard-history/issues/01-undo-redo-bare-editor.md`.
+Реализовано в `pycasso/__init__.py` (пакет остаётся однофайловым):
+
+- `_EditorHistory` — стек undo/redo на одну сессию редактора: весь стек
+  (не один шаг), «действие» = список `[(артист, до, после)]` (откат
+  мультивыделения — ОДНО действие); `push()` записывает действие только
+  при реальном изменении состояний (клик без движения — не действие) и
+  отрезает redo-стек; `reset()` зовётся при открытии редактора — история
+  не переживает окно. Экземпляр — модульный `_editor_history`.
+- Состояние артиста `_hist_state`: кортеж (позиция текста в координатах
+  вызова, `ann.xy` если есть стрелка, флаг `_pycasso_tip_pinned`,
+  `_pycasso_scale`). Те же инварианты, что при json (§4): никаких
+  пикселей; отмена возвращает фактические атрибуты (`set_position`,
+  `xy` + pin-флаг, `set_fontsize(base_fontsize × scale)` — база берётся
+  с артиста, поэтому undo масштабирования восстанавливает fontsize
+  точно). Сравнение состояний — с эпсилоном 1e-12 (`_hist_equal`).
+- Съёмка «до» — в момент захвата, запись «после» — при отпускании
+  кнопки, поэтому промежуточные motion не дробят действие. Точки съёмки:
+  `_Draggable._on_press` (drag текста и кончика; «после» в
+  `_on_release`), `_SelectionController._on_press`/`_on_release`
+  (масштабирование за угловой маркер и групповое перемещение при
+  мультивыделении — операции, которыми ВЛАДЕЕТ контроллер; снимок
+  берётся только в этих ветках, иначе одиночный drag записался бы
+  дважды — контроллером и `_Draggable`). `disconnect()` обоих сбрасывает
+  незакрытый снимок.
+- Клавиатура: в bare-редакторе `root.bind_all('<Control-z>')`,
+  `<Control-Shift-Z>`, `<Control-y>` — уровень приложения, как Esc
+  (§6.6), с `'break'`. В pyplot-ветке undo/redo-клавиши НЕ вешались
+  (тикет требует только bare-редактор), но сама история пишется и там.
+- После undo/redo — `_history_refresh()`: синхронизация рамок
+  (`fig._pycasso_selection` → `_sync_all` + `_refresh_frames`) и
+  `draw_idle()` по всем фигурам сессии.
+- Осознанное упрощение: undo drag'а кончика снимает закрепление
+  (`_pycasso_tip_pinned = False`), но НЕ возвращает `annotation_clip`
+  (он был принудительно выключен при захвате) — визуально безвредно.
+
+Тест — `tests/test_undo_redo.py` («Тест 17», без окон, стиль
+`test_selection_resize.py`; undo/redo вызываются напрямую у
+`pycasso._editor_history`): точность позиции при undo (== координатам
+вызова), redo, отрезание redo новым действием, промежуточные motion не
+дробят, undo масштаба (fontsize == базовому, scale == 1.0), undo
+кончика (xy и снятие pin), мультивыделение одним действием, пустая
+история, согласованность json с undo-состоянием после close_event.
+Прогон `example.py` с `_PYCASSO_AUTOCLOSE_MS` при пустой истории —
+без исключений (2026-11-26, MPLBACKEND=Agg). Статус: 17/17 PASS.
