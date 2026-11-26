@@ -1,0 +1,401 @@
+<!DOCTYPE html>
+<!-- ============================================================
+     ПРОТОТИП (throwaway). Вопрос: правильно ли ощущается модель
+     выделения и пропорционального растягивания рамкой с угловыми
+     квадратными маркерами:
+       - первое нажатие на объект активирует его рамку;
+       - клик по другому объекту переносит выделение;
+       - Ctrl+клик добавляет/убирает объект из выделения;
+       - выделенные двигаются совместно;
+       - при множественном выделении рамка — у КАЖДОГО объекта своя,
+         но тянуть можно за любой угол: масштабируются ВСЕ выделенные
+         одним коэффициентом, каждый — на месте (его противоположный
+         угол неподвижен, позиции не смещаются); группа двигается
+         совместно;
+       - клик по пустому месту снимает выделение.
+     Модуль SceneState в <script> — чистый, его можно перенести
+     в реальный код. Страница вокруг — одноразовая.
+     ============================================================ -->
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Прототип: рамка выделения и пропорциональное растягивание</title>
+<style>
+  :root { --accent: #2563eb; --ink: #1e293b; --muted: #64748b; }
+  * { box-sizing: border-box; }
+  body { font-family: "Segoe UI", system-ui, sans-serif; color: var(--ink);
+         margin: 24px auto; max-width: 980px; padding: 0 16px; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  p.intro { color: var(--muted); margin: 0 0 16px; font-size: 14px; }
+  #layout { display: flex; gap: 20px; align-items: flex-start; }
+  #stage-wrap { flex: 1; }
+  svg#stage { border: 1px solid #cbd5e1; background: #f8fafc; display: block;
+              touch-action: none; user-select: none; cursor: default; }
+  #panel { width: 280px; font-size: 13px; }
+  #panel h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em;
+              color: var(--muted); margin: 0 0 8px; }
+  .field { margin-bottom: 6px; }
+  .field b { font-weight: 600; }
+  .changed { color: var(--accent); font-weight: 600; }
+  .objcard { border: 1px solid #e2e8f0; border-radius: 6px; padding: 6px 8px;
+             margin-bottom: 6px; }
+  .objcard.sel { border-color: var(--accent); background: #eff6ff; }
+  .objcard .sz { color: var(--muted); font-size: 12px; }
+  #hint { margin-top: 14px; color: var(--muted); font-size: 13px; line-height: 1.5; }
+  #hint kbd { background:#e2e8f0; border-radius:4px; padding:0 5px; font-size:12px; }
+  #log { margin-top: 10px; font-size: 12px; color: var(--muted); max-height: 120px;
+         overflow-y: auto; border-top: 1px dashed #e2e8f0; padding-top: 6px; }
+</style>
+</head>
+<body>
+<h1>Прототип: рамка выделения и пропорциональное растягивание</h1>
+<p class="intro">
+  Вопрос: ощущается ли правильно такая модель — нажатие на объект показывает его рамку
+  с квадратами по углам; тянешь за угол — объект растягивается <b>пропорционально</b>;
+  Ctrl+клик собирает несколько объектов, они двигаются и растягиваются совместно
+  (пропорционально друг другу); клик по пустому месту снимает выделение.
+  Справа — полное состояние модели после каждого действия.
+</p>
+
+<div id="layout">
+  <div id="stage-wrap">
+    <svg id="stage" width="640" height="460" viewBox="0 0 640 460"></svg>
+  </div>
+  <div id="panel">
+    <h2>Состояние</h2>
+    <div class="field">Режим: <b id="st-mode">покой</b></div>
+    <div class="field">Выделено: <b id="st-sel">—</b></div>
+    <div id="obj-list"></div>
+    <div id="hint">
+      <b>Что попробовать:</b><br>
+      1. Кликните по объекту — появится рамка с 4 квадратами по углам.<br>
+      2. Потяните за угловой квадрат — пропорциональное растяжение от противоположного угла.<br>
+      3. Потяните за сам объект — перемещение.<br>
+      4. <kbd>Ctrl</kbd>+клик — добавить/убрать из выделения; рамка появляется у каждого выделенного.<br>
+      5. Тяните угол любого объекта — растянутся ВСЕ выделенные, каждый на своём месте.<br>
+      6. Клик по пустому месту — снять выделение.
+    </div>
+    <div id="log"></div>
+  </div>
+</div>
+
+<script>
+"use strict";
+/* ===================== ЧИСТЫЙ МОДУЛЬ (без DOM) =====================
+   Модель сцены: объекты, выделение, текущее взаимодействие.
+   Форма выбрана так, чтобы её можно было перенести в pycasso:
+   точный аналог будет оперировать bounding box артистов в
+   пикселях канваса, а масштаб — пересчитывать позиции в
+   координатах вызова. */
+
+const MIN_SIZE = 18; // минимальный размер объекта при сжатии, px
+
+function makeScene(objects) {
+  return {
+    objects: objects.map(o => ({ ...o })), // [{id, x, y, w, h, label}]
+    selection: [],        // массив id в порядке выделения
+    mode: "idle",         // idle | moving | scaling
+    dragStart: null,      // {x, y} точка нажатия
+    // при scaling: снимок геометрии на начало растяжения
+    scaleSnapshot: null,  // {anchor:{x,y}, startPointer:{x,y}, items:[{id,x,y,w,h}]}
+    moveSnapshot: null,   // {items:[{id,x,y}]}
+    lastEvent: null,      // для панели: что изменилось
+  };
+}
+
+function groupBBox(scene, ids) {
+  const objs = scene.objects.filter(o => ids.includes(o.id));
+  const x1 = Math.min(...objs.map(o => o.x)), y1 = Math.min(...objs.map(o => o.y));
+  const x2 = Math.max(...objs.map(o => o.x + o.w)), y2 = Math.max(...objs.map(o => o.y + o.h));
+  return { x: x1, y: y1, w: x2 - x1, h: y2 - y1 };
+}
+
+/* Действия модели. Каждое возвращает новую интерпретацию состояния
+   (мутируем scene — прототипу этого достаточно; чистота — в том,
+   что вся логика здесь, без DOM). */
+
+function hitObject(scene, px, py) {
+  // верхний по z = последний в массиве
+  for (let i = scene.objects.length - 1; i >= 0; i--) {
+    const o = scene.objects[i];
+    if (px >= o.x && px <= o.x + o.w && py >= o.y && py <= o.y + o.h) return o.id;
+  }
+  return null;
+}
+
+function pointerDown(scene, px, py, ctrl) {
+  const hit = hitObject(scene, px, py);
+  if (hit === null) {
+    // клик по пустому месту — снять выделение
+    scene.selection = [];
+    scene.mode = "idle";
+    scene.lastEvent = { what: "deselect" };
+    return scene;
+  }
+  if (ctrl) {
+    // Ctrl+клик — переключить объект в выделении
+    const i = scene.selection.indexOf(hit);
+    if (i >= 0) scene.selection.splice(i, 1);
+    else scene.selection.push(hit);
+    scene.lastEvent = { what: "ctrl-toggle", id: hit };
+  } else if (!scene.selection.includes(hit)) {
+    // обычный клик по невыделенному — выделить только его
+    scene.selection = [hit];
+    scene.lastEvent = { what: "select", id: hit };
+  } else {
+    scene.lastEvent = { what: "already-selected", id: hit };
+  }
+  // готовим возможное перемещение (станет фактическим после порога 3px)
+  scene.dragStart = { x: px, y: py };
+  scene.mode = "idle";
+  scene.moveSnapshot = null;
+  scene.scaleSnapshot = null;
+  return scene;
+}
+
+function beginMoveIfNeeded(scene, px, py) {
+  if (scene.dragStart && scene.mode === "idle" && scene.selection.length &&
+      Math.hypot(px - scene.dragStart.x, py - scene.dragStart.y) > 3) {
+    scene.mode = "moving";
+    scene.moveSnapshot = {
+      items: scene.objects.filter(o => scene.selection.includes(o.id))
+                          .map(o => ({ id: o.id, x: o.x, y: o.y })),
+    };
+    scene.lastEvent = { what: "begin-move" };
+  }
+}
+
+function pointerMove(scene, px, py) {
+  if (!scene.selection.length) return scene;
+  if (scene.mode === "moving") {
+    const dx = px - scene.dragStart.x, dy = py - scene.dragStart.y;
+    for (const s of scene.moveSnapshot.items) {
+      const o = scene.objects.find(o => o.id === s.id);
+      o.x = s.x + dx; o.y = s.y + dy;
+    }
+    scene.lastEvent = { what: "move", dx, dy };
+  } else if (scene.mode === "scaling") {
+    const snap = scene.scaleSnapshot;
+    const bx = snap.groupAnchor.x, by = snap.groupAnchor.y;
+    const sx0 = snap.startPointer.x - bx, sy0 = snap.startPointer.y - by;
+    // один общий коэффициент для всех (по общей рамке группы)
+    let f = 1;
+    if (Math.abs(sx0) > 1e-6 && Math.abs(sy0) > 1e-6) {
+      const fx = (px - bx) / sx0, fy = (py - by) / sy0;
+      f = Math.max(Math.abs(fx), Math.abs(fy));
+      if (fx < 0 || fy < 0) f = Math.abs(f); // через центр не переворачиваем
+    }
+    f = Math.max(f, 0.05);
+    // каждый объект тянется от СВОЕГО неподвижного угла — позиция
+    // (его противоположный угол) сохраняется, размеры меняются на f
+    for (const s of snap.items) {
+      const o = scene.objects.find(o => o.id === s.id);
+      o.x = s.anchor.x + (s.x - s.anchor.x) * f;
+      o.y = s.anchor.y + (s.y - s.anchor.y) * f;
+      o.w = Math.max(MIN_SIZE, s.w * f);
+      o.h = Math.max(MIN_SIZE, s.h * f);
+    }
+    scene.lastEvent = { what: "scale", factor: f };
+  } else {
+    beginMoveIfNeeded(scene, px, py);
+  }
+  return scene;
+}
+
+function handleAt(scene, px, py) {
+  // угловые маркеры КАЖДОГО выделенного объекта, радиус захвата 8px
+  for (const id of scene.selection) {
+    const o = scene.objects.find(o => o.id === id);
+    const corners = {
+      nw: [o.x, o.y], ne: [o.x + o.w, o.y],
+      sw: [o.x, o.y + o.h], se: [o.x + o.w, o.y + o.h],
+    };
+    for (const [name, [cx, cy]] of Object.entries(corners)) {
+      if (Math.hypot(px - cx, py - cy) <= 8) return { id, corner: name };
+    }
+  }
+  return null;
+}
+
+function beginScale(scene, targetId, corner, px, py) {
+  // масштабируются ВСЕ выделенные одним коэффициентом f, но КАЖДЫЙ —
+  // на месте: его собственный противоположный угол остаётся неподвижен,
+  // позиция элементов не смещается, меняются только размеры
+  const b = groupBBox(scene, scene.selection);
+  // общий коэффициент считаем от общей рамки группы (противоположный угол)
+  const groupAnchor = {
+    nw: { x: b.x + b.w, y: b.y + b.h },
+    ne: { x: b.x,       y: b.y + b.h },
+    sw: { x: b.x + b.w, y: b.y },
+    se: { x: b.x,       y: b.y },
+  }[corner];
+  scene.mode = "scaling";
+  scene.scaleSnapshot = {
+    corner,
+    groupAnchor,
+    startPointer: { x: px, y: py },
+    items: scene.objects.filter(o => scene.selection.includes(o.id))
+                        .map(o => ({
+                          id: o.id, x: o.x, y: o.y, w: o.w, h: o.h,
+                          // свой неподвижный угол каждого объекта
+                          anchor: {
+                            nw: { x: o.x + o.w, y: o.y + o.h },
+                            ne: { x: o.x,       y: o.y + o.h },
+                            sw: { x: o.x + o.w, y: o.y },
+                            se: { x: o.x,       y: o.y },
+                          }[corner],
+                        })),
+  };
+  scene.lastEvent = { what: "begin-scale", from: targetId, corner };
+  return scene;
+}
+
+function pointerUp(scene) {
+  if (scene.mode !== "idle") scene.lastEvent = { what: "end-" + scene.mode };
+  scene.mode = "idle";
+  scene.dragStart = null;
+  scene.moveSnapshot = null;
+  scene.scaleSnapshot = null;
+  return scene;
+}
+
+/* ===================== СТРАНИЦА (одноразовая оболочка) ===================== */
+
+const stage = document.getElementById("stage");
+const NS = "http://www.w3.org/2000/svg";
+let scene = makeScene([
+  { id: "title",  x: 60,  y: 40,  w: 220, h: 60,  label: "Заголовок" },
+  { id: "noteA",  x: 340, y: 90,  w: 180, h: 90,  label: "Подпись A" },
+  { id: "noteB",  x: 120, y: 220, w: 150, h: 150, label: "Подпись B" },
+  { id: "legend", x: 400, y: 280, w: 190, h: 110, label: "Легенда" },
+]);
+
+function el(tag, attrs) {
+  const e = document.createElementNS(NS, tag);
+  for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+  return e;
+}
+
+function toSceneCoords(ev) {
+  const r = stage.getBoundingClientRect();
+  return { x: ev.clientX - r.left, y: ev.clientY - r.top };
+}
+
+let hoverHandle = null;
+
+function render() {
+  stage.innerHTML = "";
+  // объекты
+  for (const o of scene.objects) {
+    const sel = scene.selection.includes(o.id);
+    const g = el("g", {});
+    g.appendChild(el("rect", {
+      x: o.x, y: o.y, width: o.w, height: o.h, rx: 6,
+      fill: sel ? "#dbeafe" : "#ffffff",
+      stroke: sel ? "#2563eb" : "#94a3b8", "stroke-width": sel ? 1.5 : 1,
+    }));
+    const t = el("text", {
+      x: o.x + o.w / 2, y: o.y + o.h / 2, "text-anchor": "middle",
+      "dominant-baseline": "middle", "font-size": 13,
+      fill: sel ? "#1d4ed8" : "#475569",
+    });
+    t.textContent = o.label;
+    g.appendChild(t);
+    g.style.cursor = "move";
+    g.addEventListener("pointerdown", ev => {
+      const p = toSceneCoords(ev);
+      pointerDown(scene, p.x, p.y, ev.ctrlKey || ev.metaKey);
+      stage.setPointerCapture(ev.pointerId);
+      render();
+    });
+    stage.appendChild(g);
+  }
+  // своя рамка с угловыми маркерами у КАЖДОГО выделенного объекта
+  for (const id of scene.selection) {
+    const o = scene.objects.find(o => o.id === id);
+    stage.appendChild(el("rect", {
+      x: o.x - 6, y: o.y - 6, width: o.w + 12, height: o.h + 12,
+      fill: "none", stroke: "#2563eb", "stroke-width": 1,
+      "stroke-dasharray": "4 3", "pointer-events": "none",
+    }));
+    const corners = {
+      nw: [o.x - 6, o.y - 6], ne: [o.x + o.w + 6, o.y - 6],
+      sw: [o.x - 6, o.y + o.h + 6], se: [o.x + o.w + 6, o.y + o.h + 6],
+    };
+    for (const [name, [cx, cy]] of Object.entries(corners)) {
+      const hovered = hoverHandle && hoverHandle.id === id && hoverHandle.corner === name;
+      const h = el("rect", {
+        x: cx - 5, y: cy - 5, width: 10, height: 10,
+        fill: hovered ? "#1d4ed8" : "#ffffff",
+        stroke: "#2563eb", "stroke-width": 1.5,
+      });
+      h.style.cursor = (name === "nw" || name === "se") ? "nwse-resize" : "nesw-resize";
+      h.addEventListener("pointerdown", ev => {
+        const p = toSceneCoords(ev);
+        beginScale(scene, id, name, p.x, p.y);
+        stage.setPointerCapture(ev.pointerId);
+        render();
+      });
+      stage.appendChild(h);
+    }
+  }
+  // пустой фон: клик = снять выделение (pointerdown на самом svg)
+  renderPanel();
+}
+
+stage.addEventListener("pointermove", ev => {
+  const p = toSceneCoords(ev);
+  if (scene.mode === "idle" && !scene.dragStart) {
+    hoverHandle = handleAt(scene, p.x, p.y);
+    if (hoverHandle) { render(); return; }
+  }
+  pointerMove(scene, p.x, p.y);
+  render();
+});
+// клик по пустому месту (не по объекту и не по маркеру) — снять выделение
+stage.addEventListener("pointerdown", ev => {
+  if (ev.target === stage) {
+    const p = toSceneCoords(ev);
+    pointerDown(scene, p.x, p.y, ev.ctrlKey || ev.metaKey);
+    render();
+  }
+});
+stage.addEventListener("pointerup", () => { pointerUp(scene); render(); });
+
+/* Панель состояния: полный снимок после каждого действия */
+const lastWhat = {};
+function renderPanel() {
+  const modeNames = { idle: "покой", moving: "перемещение", scaling: "растяжение" };
+  const modeEl = document.getElementById("st-mode");
+  modeEl.textContent = modeNames[scene.mode];
+  modeEl.className = scene.mode !== "idle" ? "changed" : "";
+  document.getElementById("st-sel").textContent =
+    scene.selection.length ? scene.selection.join(", ") : "—";
+
+  const list = document.getElementById("obj-list");
+  list.innerHTML = "";
+  for (const o of scene.objects) {
+    const sel = scene.selection.includes(o.id);
+    const card = document.createElement("div");
+    card.className = "objcard" + (sel ? " sel" : "");
+    card.innerHTML = `<b>${o.label}</b> <span class="sz">${o.id}</span><br>` +
+      `<span class="sz">x=${Math.round(o.x)} y=${Math.round(o.y)} ` +
+      `ш=${Math.round(o.w)} в=${Math.round(o.h)}</span>`;
+    list.appendChild(card);
+  }
+  if (scene.lastEvent) {
+    const key = scene.lastEvent.what;
+    if (["select","ctrl-toggle","deselect","begin-move","begin-scale","end-moving","end-scaling"]
+        .includes(key)) {
+      const line = document.createElement("div");
+      line.textContent = "· " + JSON.stringify(scene.lastEvent);
+      const log = document.getElementById("log");
+      log.prepend(line);
+      while (log.children.length > 12) log.lastChild.remove();
+    }
+  }
+}
+render();
+</script>
+</body>
+</html>

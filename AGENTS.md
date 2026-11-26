@@ -167,6 +167,7 @@ interactive()
 |---|---|
 | `InteractiveText`, `InteractiveAnnotation` (+ `_InteractiveMixin`) | подклассы `Text`/`Annotation` с `enable/disable_dragging()`; `textcoords='data'` по умолчанию |
 | `_Draggable` | своя реализация drag на `button_press/motion/release`; радиус захвата кончика `TIP_GRAB_PX = 12` px |
+| `_SelectionModel` / `_SelectionController` | выделение рамкой с угловыми маркерами, мультивыделение по Ctrl, совместное перемещение и пропорциональное масштабирование (тикет 01, §12); модель — чистая арифметика над прямоугольниками (перенос прототипа `prototype_selection/prototype_selection_resize.html`), контроллер связывает её с артистами и рисует временные artists-рамки |
 | `_run_bare_editor()` | собственное Tk-окно (основной путь); окно ровно `figsize*dpi` px, без toolbar, `resizable(False,False)`, `unbind('<Map>')`, `_check_geometry()` — однократная проверка через 500 мс (`root.after`) |
 | `_snapshot_figs` / `_restore_fig_geometry` | точный снимок и возврат `size_inches`+`dpi` вокруг любого показа окна |
 | `_shrink_figs_to_screen` / `_fit_scale` | временное уменьшение dpi для вписывания окна в экран (сообщение с процентом масштаба) |
@@ -551,12 +552,15 @@ Qt-теста; нет matplotlib_inline — `test_inline_backend`. Код воз
 (`python tests\test_arrow_tip.py`) — но его артефакты (`t*.json`)
 появятся в текущем каталоге.
 
-### Состав (14 тестов)
+### Состав (15 тестов)
 
 - Совсем без окон: `test_arrow_tip` (drag кончика + JSON + совместимость
   форматов), `test_backend_detection` (бывш. `test_plta.py`: детекция
   бэкенда через **фейковый** GUI-бэкенд `fakegui`, перенос фигур,
-  сохранение, subprocess-fallback, `_find_script`).
+  сохранение, subprocess-fallback, `_find_script`),
+  `test_selection_resize` (выделение рамкой, мультивыделение,
+  пропорциональное масштабирование — синтетикой mpl-событий на Agg,
+  см. §12; тикет `.scratch/selection-resize/issues/01-…md`).
 - Нужен Tk (реальное окно редактора/TkAgg; тесты закрывают его сами —
   автозакрытие или синтетика Esc): `test_bare_editor_geom`,
   `test_bare_editor_drag`, `test_bare_editor_escape` (Esc на canvas и
@@ -646,3 +650,62 @@ Python 3.13.7, matplotlib 3.10.8, Tk 8.6, PyQt6; все 14 тестов чере
   проверены 3.10.0 и 3.10.8 (Windows, весь набор тестов) и 3.9/3.11
   (песочница z.ai, истор.). Поведение приватных API на 3.8/3.9 — см.
   §6.5. Python>=3.8.
+
+## 12. Выделение рамкой, мультивыделение, пропорциональный размер (тикет 01)
+
+Постановка: `.scratch/selection-resize/issues/01-selection-frames-and-resize.md`;
+первоисточник модели — прототип
+`prototype_selection/prototype_selection_resize.html`. Тикет 02
+(`02-json-size-persistence.md`) — сохранение размера в json —
+зависит от этого кода и пока не реализован.
+
+Устройство (всё в `pycasso/__init__.py`, пакет остаётся однофайловым):
+
+- `_SelectionModel` — ЧИСТАЯ арифметика над прямоугольниками в пикселях
+  канваса (перенос модуля makeScene прототипа: pointer_down /
+  begin_move_if_needed / pointer_move / begin_scale / pointer_up /
+  handle_at / group_bbox / hit_object). Никаких Tk/matplotlib-зависимостей.
+  Константы: `MIN_SIZE = 18`, порог drag'а 3 px (`_SEL_DRAG_THRESHOLD`),
+  выступ рамки 6 px (`_SEL_PAD`), захват маркера 8 px
+  (`_SEL_HANDLE_GRAB`), размер маркера 10 px.
+- `_SelectionController` — связывает модель с артистами фигуры:
+  синхронизирует bbox/позиции (пиксели канваса ↔ модель), применяет
+  результаты (позиция артиста — ТОЛЬКО через обратную трансформацию
+  самого артиста, как в `_Draggable`, §6.4; размер текста — через
+  `set_fontsize(f)`), рисует рамки. Подписывается на canvas
+  `button_press/motion/release` + `draw_event` (рамки следуют за bbox
+  при одиночном drag'е обычным `_Draggable`).
+- Рамки — временные artists (`Rectangle` с
+  `IdentityTransform()` в display-пикселях, `clip_on=False`,
+  `zorder=1e6`, помечены `_pycasso_frame = True`): создаются лениво,
+  скрываются при сбросе выделения и УДАЛЯЮТСЯ из `fig.artists` в
+  `disconnect()`, который зовётся из `on_close` обеих веток редактора —
+  иначе попали бы в последующий `savefig()`.
+- Приоритет нажатия: угловой маркер выделенного → масштабирование ВСЕХ
+  выделенных одним коэффициентом (от общей рамки группы), каждый —
+  «на месте» (его противоположный угол неподвижен); клик у острия
+  стрелки (радиус `TIP_GRAB_PX`) — отдаётся `_Draggable` (кончик
+  важнее рамки); клик по объекту — выделение (Ctrl — переключение);
+  пустое место — сброс. При мультивыделении совместное перемещение
+  делает контроллер, а одиночный drag остаётся `_Draggable`:
+  переключение — через модульный флаг `_selection_suppress`, который
+  `_Draggable` проверяет в `_on_press`/`_on_motion`.
+- ПОРЯДОК ВАЖЕН: контроллеры создаются ДО `enable_dragging()`
+  (helper `_selection_controllers(figs)`) — их обработчик нажатия
+  должен получить событие раньше `_Draggable` (mpl вызывает подписки
+  по порядку cid). В обеих ветках: `_run_bare_editor()` и
+  `_enable_drag_and_save()` (она покрывает и pyplot-ветку, и
+  subprocess-редактор).
+- Размер «текста» меняется через fontsize: bbox текста при смене
+  fontsize масштабируется примерно пропорционально, позиция
+  масштабируется тем же коэффициентом от якоря — раскладка осей не
+  затрагивается, «минимальный размер 18 px» реализован полом
+  коэффициента `f_min` в `begin_scale` (переворот исключён: f всегда
+  положительный).
+
+Тест — `tests/test_selection_resize.py` («Тест 15», без окон:
+синтетика `MouseEvent(..., key='control')` через
+`canvas.callbacks.process`, доступ к контроллеру через
+`fig._pycasso_selection`). Статус: проходит на рабочем столе
+пользователя (Windows, mpl 3.10.8) 2026-11-26; ручной сценарий
+`example.py` мышью не прогонялся.

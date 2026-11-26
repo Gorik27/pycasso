@@ -208,6 +208,8 @@ class _Draggable:
             return None
 
     def _on_press(self, event):
+        if _selection_suppress[0]:
+            return  # нажатие захвачено выделением (рамка/группа) — см. контроллер
         if event.x is None or event.y is None:
             return
         # 1) Кончик стрелки: клик рядом с остриём имеет приоритет над текстом.
@@ -237,6 +239,8 @@ class _Draggable:
         self.press = ('text', self.ann.get_position(), xd, yd)
 
     def _on_motion(self, event):
+        if _selection_suppress[0]:
+            return  # идёт групповое перемещение/масштабирование выделения
         if self.press is None or event.x is None or event.y is None:
             return
         if self.press[0] == 'tip':
@@ -265,6 +269,480 @@ class _Draggable:
     def disconnect(self):
         for cid in self.cids:
             self.ann.figure.canvas.mpl_disconnect(cid)
+
+
+# ---------------------------------------------------------------------------
+# Выделение рамкой, мультивыделение, пропорциональное изменение размера.
+#
+# Первоисточник модели — прототип
+# prototype_selection/prototype_selection_resize.html (модуль makeScene /
+# pointerDown / pointerMove / beginScale / pointerUp, groupBBox, handleAt).
+# Логика выделения и масштабирования вынесена в чистый класс
+# _SelectionModel (только арифметика над прямоугольниками в пикселях
+# канваса, никаких Tk/matplotlib-зависимостей); _SelectionController
+# связывает её с конкретной фигурой: отображает bbox артистов в модель,
+# применяет результаты модели обратно (позиция — через обратную
+# трансформацию самого артиста, см. §6.4 AGENTS.md; размер текста —
+# через fontsize), и рисует рамки выделения временными artists.
+# ---------------------------------------------------------------------------
+
+_SEL_MIN_SIZE = 18.0      # минимальный размер объекта при сжатии, px
+_SEL_PAD = 6.0            # выступ рамки за bbox, px
+_SEL_HANDLE_GRAB = 8.0    # радиус захвата углового маркера, px
+_SEL_DRAG_THRESHOLD = 3.0 # порог начала перемещения, px
+_SEL_COLOR = '#2563eb'    # цвет рамки/маркеров
+_SEL_HANDLE_SIZE = 10.0   # размер квадратного маркера, px
+
+# Пока True, обычный per-артистный _Draggable не реагирует на события:
+# нажатие захвачено выделением (групповое перемещение или масштабирование).
+_selection_suppress = [False]
+
+
+class _SelectionModel:
+    """Чистая модель выделения/перемещения/пропорционального масштабирования.
+
+    Перенос прототипного makeScene. Геометрия объекта — dict
+    {'x','y','w','h','px','py'} в пикселях канваса, где (px, py) — позиция
+    артиста (точка get_position, переведённая в display). Все методы
+    оперируют только числами; связь с артистами — задача контроллера.
+    """
+
+    def __init__(self):
+        self.objects = {}    # oid -> геометрия
+        self.order = []      # oid в z-порядке (последний — верхний)
+        self.selection = []  # oid в порядке выделения
+        self.mode = 'idle'   # idle | moving | scaling
+        self.drag_start = None        # {'x','y'} точка нажатия
+        self.move_snapshot = None     # {'items': {oid: {'px','py'}}}
+        self.scale_snapshot = None
+        self.last = None              # последнее событие модели
+
+    def set_geometry(self, oid, x, y, w, h, px, py):
+        self.objects[oid] = {'x': x, 'y': y, 'w': w, 'h': h, 'px': px, 'py': py}
+        if oid not in self.order:
+            self.order.append(oid)
+
+    @staticmethod
+    def _corners(o):
+        x2, y2 = o['x'] + o['w'], o['y'] + o['h']
+        return {'nw': (o['x'], o['y']), 'ne': (x2, o['y']),
+                'sw': (o['x'], y2), 'se': (x2, y2)}
+
+    # потянутый угол -> его противоположный (неподвижный) угол
+    _OPPOSITE = {'nw': 'se', 'ne': 'sw', 'sw': 'ne', 'se': 'nw'}
+
+    def group_bbox(self, ids):
+        objs = [self.objects[i] for i in ids]
+        x1 = min(o['x'] for o in objs)
+        y1 = min(o['y'] for o in objs)
+        x2 = max(o['x'] + o['w'] for o in objs)
+        y2 = max(o['y'] + o['h'] for o in objs)
+        return {'x': x1, 'y': y1, 'w': x2 - x1, 'h': y2 - y1}
+
+    def hit_object(self, px, py):
+        """Верхний по z объект, чей bbox содержит точку, или None."""
+        for oid in reversed(self.order):
+            o = self.objects[oid]
+            if o['x'] <= px <= o['x'] + o['w'] and o['y'] <= py <= o['y'] + o['h']:
+                return oid
+        return None
+
+    def handle_at(self, px, py):
+        """(oid, corner) углового маркера ЛЮБОГО выделенного объекта."""
+        for oid in self.selection:
+            for name, (cx, cy) in self._corners(self.objects[oid]).items():
+                if ((px - cx) ** 2 + (py - cy) ** 2) <= _SEL_HANDLE_GRAB ** 2:
+                    return (oid, name)
+        return None
+
+    def pointer_down(self, px, py, ctrl):
+        hit = self.hit_object(px, py)
+        if hit is None:
+            # клик по пустому месту — снять выделение
+            self.selection = []
+            self.mode = 'idle'
+            self.last = {'what': 'deselect'}
+            return
+        if ctrl:
+            # Ctrl+клик переключает объект в выделении
+            if hit in self.selection:
+                self.selection.remove(hit)
+            else:
+                self.selection.append(hit)
+            self.last = {'what': 'ctrl-toggle', 'id': hit}
+        elif hit not in self.selection:
+            self.selection = [hit]
+            self.last = {'what': 'select', 'id': hit}
+        else:
+            self.last = {'what': 'already-selected', 'id': hit}
+        # возможное перемещение станет фактическим после порога 3 px
+        self.drag_start = {'x': px, 'y': py}
+        self.mode = 'idle'
+
+    def begin_move_if_needed(self, px, py):
+        if (self.drag_start is not None and self.mode == 'idle'
+                and self.selection
+                and ((px - self.drag_start['x']) ** 2
+                     + (py - self.drag_start['y']) ** 2)
+                > _SEL_DRAG_THRESHOLD ** 2):
+            self.mode = 'moving'
+            self.move_snapshot = {
+                'items': {oid: {'px': self.objects[oid]['px'],
+                                'py': self.objects[oid]['py']}
+                          for oid in self.selection},
+            }
+            self.last = {'what': 'begin-move'}
+            return True
+        return False
+
+    def pointer_move(self, px, py):
+        if not self.selection:
+            return
+        if self.mode == 'moving':
+            dx = px - self.drag_start['x']
+            dy = py - self.drag_start['y']
+            for oid, s in self.move_snapshot['items'].items():
+                o = self.objects[oid]
+                o['px'] = s['px'] + dx
+                o['py'] = s['py'] + dy
+            self.last = {'what': 'move', 'dx': dx, 'dy': dy}
+        elif self.mode == 'scaling':
+            snap = self.scale_snapshot
+            bx, by = snap['group_anchor']['x'], snap['group_anchor']['y']
+            sx0 = snap['start']['x'] - bx
+            sy0 = snap['start']['y'] - by
+            # один общий коэффициент для всех — от общей рамки группы
+            f = 1.0
+            if abs(sx0) > 1e-6 and abs(sy0) > 1e-6:
+                fx = (px - bx) / sx0
+                fy = (py - by) / sy0
+                f = max(abs(fx), abs(fy))  # через центр не переворачиваем
+            # минимальный размер каждого объекта (не переворачиваем и не
+            # сжимаем меньше MIN_SIZE ни по одной стороне ни у одного)
+            f = max(f, max(snap['f_min'], 0.05))
+            # каждый объект тянется от СВОЕГО неподвижного угла — позиция
+            # сохраняется, меняются только размеры (позиция артиста
+            # масштабируется тем же коэффициентом от того же якоря)
+            for oid, s in snap['items'].items():
+                o = self.objects[oid]
+                o['x'] = s['anchor'][0] + (s['x'] - s['anchor'][0]) * f
+                o['y'] = s['anchor'][1] + (s['y'] - s['anchor'][1]) * f
+                o['w'] = max(_SEL_MIN_SIZE, s['w'] * f)
+                o['h'] = max(_SEL_MIN_SIZE, s['h'] * f)
+                o['px'] = s['anchor'][0] + (s['px'] - s['anchor'][0]) * f
+                o['py'] = s['anchor'][1] + (s['py'] - s['anchor'][1]) * f
+            self.last = {'what': 'scale', 'factor': f}
+
+    def begin_scale(self, target_oid, corner, px, py):
+        # масштабируются ВСЕ выделенные одним коэффициентом, каждый —
+        # на месте: его собственный противоположный угол остаётся
+        # неподвижным
+        b = self.group_bbox(self.selection)
+        b_opposite = self._corners(b)[self._OPPOSITE[corner]]
+        group_anchor = {'x': b_opposite[0], 'y': b_opposite[1]}
+        items = {}
+        f_min = 0.05
+        for oid in self.selection:
+            o = self.objects[oid]
+            anchor = self._corners(o)[self._OPPOSITE[corner]]
+            if o['w'] > 1e-6:
+                f_min = max(f_min, _SEL_MIN_SIZE / o['w'])
+            if o['h'] > 1e-6:
+                f_min = max(f_min, _SEL_MIN_SIZE / o['h'])
+            items[oid] = {'x': o['x'], 'y': o['y'], 'w': o['w'], 'h': o['h'],
+                          'px': o['px'], 'py': o['py'], 'anchor': anchor}
+        self.mode = 'scaling'
+        self.scale_snapshot = {'corner': corner,
+                               'group_anchor': group_anchor,
+                               'start': {'x': px, 'y': py},
+                               'f_min': f_min,
+                               'items': items}
+        self.last = {'what': 'begin-scale', 'from': target_oid, 'corner': corner}
+
+    def pointer_up(self):
+        if self.mode != 'idle':
+            self.last = {'what': 'end-' + self.mode}
+        self.mode = 'idle'
+        self.drag_start = None
+        self.move_snapshot = None
+        self.scale_snapshot = None
+
+
+class _SelectionController:
+    """Связывает _SelectionModel с артистами одной фигуры и рисует рамки.
+
+    Подписывается на canvas раньше _Draggable (см. порядок создания в
+    _run_bare_editor / _enable_drag_and_save), поэтому на одно нажатие
+    первым решает: маркер (масштабирование), объект (выделение и,
+    при мультивыделении, совместное перемещение), пустое место (сброс)
+    или одиночный drag — тогда _selection_suppress сбрасывается и
+    обычный _Draggable работает как раньше.
+    """
+
+    def __init__(self, fig):
+        import matplotlib.transforms as _mtrans
+        from matplotlib.patches import Rectangle as _Rect
+        self._mtrans = _mtrans
+        self._Rect = _Rect
+        self.fig = fig
+        self.model = _SelectionModel()
+        self.arts = {}   # oid -> артист
+        self.frames = {} # oid -> {'rect': patch, 'handles': {corner: patch}}
+        self._scale_f_prev = 1.0
+        # метка для тестов (и для очистки рамок из fig.artists)
+        self._pycasso_frame_tag = '_pycasso_selection'
+
+        for oid, art in enumerate(self._editable()):
+            self.arts[oid] = art
+        self._sync_all()
+        setattr(fig, '_pycasso_selection', self)
+
+        canvas = fig.canvas
+        self.cids = [
+            canvas.mpl_connect('button_press_event', self._on_press),
+            canvas.mpl_connect('motion_notify_event', self._on_motion),
+            canvas.mpl_connect('button_release_event', self._on_release),
+            canvas.mpl_connect('draw_event', self._on_draw),
+        ]
+
+    # ------ связь артисты <-> модель ------
+
+    def _editable(self):
+        return [ann for ann, _k in _state['annotations']
+                if getattr(ann, 'figure', None) is self.fig]
+
+    def _text_bbox(self, art, renderer):
+        # У Annotation.get_window_extent bbox объединяет текст и стрелку:
+        # для рамки выделения нужен чистый bbox текста.
+        if isinstance(art, Annotation):
+            return Text.get_window_extent(art, renderer)
+        return art.get_window_extent(renderer)
+
+    def _pos_px(self, art):
+        try:
+            x, y = art.get_transform().transform(art.get_position())
+            return float(x), float(y)
+        except Exception:
+            return None
+
+    def _sync_all(self):
+        try:
+            renderer = self.fig.canvas.get_renderer()
+        except Exception:
+            renderer = None
+        for oid, art in self.arts.items():
+            try:
+                bb = self._text_bbox(art, renderer)
+                pp = self._pos_px(art)
+                if pp is None:
+                    continue
+                self.model.set_geometry(oid, bb.x0, bb.y0,
+                                        bb.width, bb.height, pp[0], pp[1])
+            except Exception:
+                continue
+
+    def _set_pos_px(self, art, target_px):
+        """Пиксели канваса -> позиция артиста через ЕГО обратную
+        трансформацию (то же правило, что в _Draggable: корректно для
+        data-координат, transAxes и любых координат вызова)."""
+        try:
+            inv = art.get_transform().inverted()
+            x, y = inv.transform((float(target_px[0]), float(target_px[1])))
+            art.set_position((float(x), float(y)))
+            return True
+        except Exception:
+            return False
+
+    # ------ события canvas ------
+
+    @staticmethod
+    def _is_ctrl(event):
+        key = getattr(event, 'key', None)
+        return bool(key) and 'control' in str(key)
+
+    def _tip_priority(self, oid, event):
+        """Клик у острия стрелки выделенного объекта: пусть его обработает
+        _Draggable (перетаскивание кончика важнее рамки выделения)."""
+        art = self.arts.get(oid)
+        if getattr(art, 'arrow_patch', None) is None:
+            return False
+        try:
+            renderer = self.fig.canvas.get_renderer()
+            tip = art._get_position_xy(renderer)
+        except Exception:
+            return False
+        if tip is None:
+            return False
+        grab = _Draggable.TIP_GRAB_PX ** 2
+        return ((event.x - tip[0]) ** 2 + (event.y - tip[1]) ** 2) <= grab
+
+    def _on_press(self, event):
+        if event.x is None or event.y is None or event.button != 1:
+            return
+        self._sync_all()
+        h = self.model.handle_at(event.x, event.y)
+        if h is not None:
+            self.model.begin_scale(h[0], h[1], event.x, event.y)
+            self._scale_f_prev = 1.0
+            _selection_suppress[0] = True
+        else:
+            hit = self.model.hit_object(event.x, event.y)
+            if hit is not None and self._tip_priority(hit, event):
+                self._refresh_frames()
+                return
+            self.model.pointer_down(event.x, event.y, self._is_ctrl(event))
+            # при мультивыделении перемещение — задача контроллера;
+            # одиночный drag оставляем обычному _Draggable
+            _selection_suppress[0] = len(self.model.selection) > 1
+        self._refresh_frames()
+        self.fig.canvas.draw_idle()
+
+    def _on_motion(self, event):
+        if event.x is None or event.y is None:
+            return
+        m = self.model
+        if m.mode == 'scaling':
+            m.pointer_move(event.x, event.y)
+            if m.last and m.last.get('what') == 'scale':
+                self._apply_scale(m.last['factor'])
+            self._refresh_frames()
+            self.fig.canvas.draw_idle()
+            return
+        if m.mode == 'moving':
+            m.pointer_move(event.x, event.y)
+            self._apply_move()
+            self._refresh_frames()
+            self.fig.canvas.draw_idle()
+            return
+        # начало перемещения: только при мультивыделении (одиночный drag
+        # делает _Draggable); без выделения делать нечего. Сразу применяем
+        # и первую дельту: события motion могут приходить поштучно.
+        if len(m.selection) > 1 and m.begin_move_if_needed(event.x, event.y):
+            m.pointer_move(event.x, event.y)
+            self._apply_move()
+            self._refresh_frames()
+            self.fig.canvas.draw_idle()
+
+    def _on_release(self, event):
+        if self.model.mode != 'idle':
+            self.model.pointer_up()
+            self._sync_all()
+            self._refresh_frames()
+            self.fig.canvas.draw_idle()
+        _selection_suppress[0] = False
+
+    def _on_draw(self, event):
+        # Рамки следуют за bbox артистов даже когда их двигал обычный
+        # _Draggable (одиночный drag). Только переносим патчи — без
+        # повторного draw из обработчика draw.
+        self._refresh_frames(sync_from_artists=True)
+
+    # ------ применение результатов модели ------
+
+    def _apply_move(self):
+        dx = self.model.last.get('dx', 0.0)
+        dy = self.model.last.get('dy', 0.0)
+        for oid, s in self.model.move_snapshot['items'].items():
+            art = self.arts.get(oid)
+            if art is None:
+                continue
+            self._set_pos_px(art, (s['px'] + dx, s['py'] + dy))
+
+    def _apply_scale(self, f):
+        ratio = f / self._scale_f_prev
+        self._scale_f_prev = f
+        for oid in self.model.selection:
+            art = self.arts.get(oid)
+            o = self.model.objects.get(oid)
+            if art is None or o is None:
+                continue
+            self._set_pos_px(art, (o['px'], o['py']))
+            try:
+                fs = art.get_fontsize() * ratio
+                if fs >= 1.0:
+                    art.set_fontsize(fs)
+            except Exception:
+                pass
+
+    # ------ рамки выделения (временные artists) ------
+
+    def _frames_visible(self):
+        return bool(self.model.selection)
+
+    def _refresh_frames(self, sync_from_artists=False):
+        if sync_from_artists:
+            self._sync_all()
+        visible = self._frames_visible()
+        for oid in list(self.frames):
+            fr = self.frames[oid]
+            on = visible and oid in self.model.selection
+            fr['rect'].set_visible(on)
+            for hp in fr['handles'].values():
+                hp.set_visible(on)
+        if not visible:
+            return
+        try:
+            renderer = self.fig.canvas.get_renderer()
+        except Exception:
+            return
+        for oid in self.model.selection:
+            art = self.arts.get(oid)
+            if art is None:
+                continue
+            try:
+                bb = self._text_bbox(art, renderer)
+            except Exception:
+                continue
+            fr = self.frames.get(oid)
+            if fr is None:
+                fr = self._make_frames()
+                self.frames[oid] = fr
+            fr['rect'].set_bounds(bb.x0 - _SEL_PAD, bb.y0 - _SEL_PAD,
+                                  bb.width + 2 * _SEL_PAD,
+                                  bb.height + 2 * _SEL_PAD)
+            corners = {'nw': (bb.x0 - _SEL_PAD, bb.y0 - _SEL_PAD),
+                       'ne': (bb.x1 + _SEL_PAD, bb.y0 - _SEL_PAD),
+                       'sw': (bb.x0 - _SEL_PAD, bb.y1 + _SEL_PAD),
+                       'se': (bb.x1 + _SEL_PAD, bb.y1 + _SEL_PAD)}
+            for name, (cx, cy) in corners.items():
+                fr['handles'][name].set_bounds(
+                    cx - _SEL_HANDLE_SIZE / 2, cy - _SEL_HANDLE_SIZE / 2,
+                    _SEL_HANDLE_SIZE, _SEL_HANDLE_SIZE)
+
+    def _make_frames(self):
+        tr = self._mtrans.IdentityTransform()
+        rect = self._Rect((0, 0), 1, 1, fill=False,
+                          edgecolor=_SEL_COLOR, linewidth=1,
+                          linestyle=(0, (4, 3)), transform=tr,
+                          clip_on=False, zorder=1e6, visible=False)
+        rect._pycasso_frame = True
+        self.fig.add_artist(rect)
+        handles = {}
+        for name in ('nw', 'ne', 'sw', 'se'):
+            hp = self._Rect((0, 0), 1, 1, facecolor='white',
+                            edgecolor=_SEL_COLOR, linewidth=1.5,
+                            transform=tr, clip_on=False, zorder=1e6 + 1,
+                            visible=False)
+            hp._pycasso_frame = True
+            self.fig.add_artist(hp)
+            handles[name] = hp
+        return {'rect': rect, 'handles': handles}
+
+    def disconnect(self):
+        for cid in self.cids:
+            try:
+                self.fig.canvas.mpl_disconnect(cid)
+            except Exception:
+                pass
+        for fr in self.frames.values():
+            for p in (fr['rect'], *fr['handles'].values()):
+                try:
+                    self.fig.artists.remove(p)
+                except Exception:
+                    pass
+        self.frames = {}
+        self.model.selection = []
+        _selection_suppress[0] = False
 
 
 # ---------- Публичный API ----------
@@ -478,11 +956,31 @@ def _save_positions():
     print(f"[pycasso] Сохранено {len(data)} позиций в {_state['json_path']}")
 
 
+def _selection_controllers(figs):
+    """Создаёт контроллеры выделения для фигур (до enable_dragging —
+    их обработчики нажатия должны срабатывать раньше _Draggable)."""
+    controllers = []
+    for f in figs:
+        try:
+            controllers.append(_SelectionController(f))
+        except Exception as e:
+            print(f"[pycasso] Рамки выделения недоступны "
+                  f"({type(e).__name__}: {e}) — работает обычный drag.")
+    return controllers
+
+
 def _enable_drag_and_save():
     """Включает drag и сохранение по close_event (внутри редактора)."""
     if not _state['annotations']:
         print("[pycasso] Нет аннотаций/текста для редактирования")
         return
+    figs = []
+    for ann, _ in _state['annotations']:
+        f = getattr(ann, 'figure', None)
+        if f is not None and all(f is not g for g in figs):
+            figs.append(f)
+    controllers = _selection_controllers(figs)
+
     for ann, _ in _state['annotations']:
         ann.enable_dragging()
 
@@ -496,10 +994,16 @@ def _enable_drag_and_save():
         _save_positions()
         for ann, _ in _state['annotations']:
             ann.disable_dragging()
+        # рамки выделения — временные artists: снимаем их, чтобы не
+        # остались в фигуре и не попали в последующий savefig
+        for c in controllers:
+            c.disconnect()
 
     fig.canvas.mpl_connect('close_event', on_close)
     print("[pycasso] Перетащите аннотации/текст (и кончики стрелок — рядом "
-          "с остриём) и закройте окно (или нажмите Esc) для сохранения.")
+          "с остриём) и закройте окно (или нажмите Esc) для сохранения. "
+          "Клик выделяет объект рамкой, тяните за угловые квадраты — "
+          "пропорциональное растягивание; Ctrl+клик — мультивыделение.")
 
 
 def _reload_and_apply_positions():
@@ -1192,6 +1696,10 @@ def _run_bare_editor():
 
     root.title("pycasso: перетащите подписи и закройте окно (Esc)")
 
+    # Контроллеры выделения — ДО enable_dragging: их обработчик нажатия
+    # должен срабатывать раньше обычного drag (см. _SelectionController).
+    controllers = _selection_controllers(figs)
+
     for ann, _k in _state['annotations']:
         ann.enable_dragging()
 
@@ -1205,6 +1713,9 @@ def _run_bare_editor():
         _save_positions()
         for ann, _k in _state['annotations']:
             ann.disable_dragging()
+        # рамки выделения — временные artists: снимаем их при закрытии
+        for c in controllers:
+            c.disconnect()
         # Отменяем свои after-таймеры: если окно закрыли раньше их срабатывания,
         # «висячий» after-скрипт после destroy() даёт в консоли шум вида
         # «invalid command name ..._check_geometry».
