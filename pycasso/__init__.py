@@ -683,6 +683,12 @@ class _SelectionController:
                 fs = art.get_fontsize() * ratio
                 if fs >= 1.0:
                     art.set_fontsize(fs)
+                    # Накопленный коэффициент относительно базы (fontsize
+                    # вызова): сохраняется в json как 'scale' — см.
+                    # _save_positions. Копим ТОЛЬКО если fontsize реально
+                    # применился (не придавлен клампом минимума), иначе в
+                    # json попал бы масштаб, которого нет на рендере.
+                    art._pycasso_scale = getattr(art, '_pycasso_scale', 1.0) * ratio
             except Exception:
                 pass
             # Точная фиксация противоположного угла: bbox текста при
@@ -860,6 +866,10 @@ def annotate(text, xy, xytext=None, ax=None, **kwargs):
     точкой. Старые форматы json (абсолютные [x, y] и
     {"text": [...], "tip": [...]}) по-прежнему читаются.
 
+    Изменённый в редакторе размер (рамка с угловыми маркерами, тикет 02)
+    сохраняется как {"scale": k} — коэффициент относительно fontsize
+    этого вызова; отсутствие поля означает масштаб 1.0.
+
     Закреплённый кончик рисуется всегда, даже если вышел за пределы осей
     (annotation_clip=False, если он не задан явно): иначе аннотация молча
     исчезла бы при повторном запуске с сохранённой точкой за осями.
@@ -883,6 +893,7 @@ def annotate(text, xy, xytext=None, ax=None, **kwargs):
 
     text_offset = None
     tip_offset = None
+    scale = None
     saved = _state['saved'].get(key)
     if saved is not None:
         if isinstance(saved, dict) and ('offset' in saved or 'tip_offset' in saved):
@@ -891,6 +902,8 @@ def annotate(text, xy, xytext=None, ax=None, **kwargs):
                 text_offset = tuple(saved['offset'])
             if saved.get('tip_offset') is not None:
                 tip_offset = tuple(saved['tip_offset'])
+            if saved.get('scale') is not None:
+                scale = float(saved['scale'])
         elif isinstance(saved, dict):
             # Старый формат — абсолютные позиции: переводим в смещение.
             if 'text' in saved:
@@ -908,9 +921,23 @@ def annotate(text, xy, xytext=None, ax=None, **kwargs):
         xy = (base_tip[0] + tip_offset[0], base_tip[1] + tip_offset[1])
         pin_tip = True
 
+    # База размера: fontsize из вызова (или rcParams). Коэффициент
+    # масштаба из json применяется К БАЗЕ (а не накопленно), как
+    # смещения — к координатам вызова. Восстановленный коэффициент
+    # запоминается на артисте (_pycasso_scale): повторное редактирование
+    # в новой сессии накапливает масштаб относительно него.
+    try:
+        base_fs = float(kwargs.get('fontsize') or matplotlib.rcParams['font.size'])
+    except (TypeError, ValueError):  # fontsize='large' и т.п.
+        base_fs = float(matplotlib.rcParams['font.size'])
+
     ann = InteractiveAnnotation(text, xy, xytext=xytext, **kwargs)
     ann._pycasso_base_text = base_text
     ann._pycasso_base_tip = base_tip
+    ann._pycasso_base_fontsize = base_fs
+    if scale is not None:
+        ann._pycasso_scale = scale
+        ann.set_fontsize(base_fs * scale)
     if pin_tip:
         ann._pycasso_tip_pinned = True
         if kwargs.get('annotation_clip') is None:
@@ -933,6 +960,10 @@ def text(x, y, s, fontdict=None, ax=None, **kwargs):
     ax.transAxes). При изменении масштаба данных достаточно поправить
     (x, y) в вызове — подпись останется на сохранённом смещении от неё.
     Старый формат (абсолютные [x, y]) по-прежнему читается.
+
+    Изменённый в редакторе размер сохраняется в той же записи как
+    {"scale": k} — коэффициент относительно fontsize этого вызова
+    (fontdict учитывается); отсутствие поля означает масштаб 1.0.
     """
     if ax is None:
         ax = plt.gca()
@@ -940,6 +971,7 @@ def text(x, y, s, fontdict=None, ax=None, **kwargs):
     key = _make_key(s)
 
     base = (float(x), float(y))
+    scale = None
     saved = _state['saved'].get(key)
     if saved is not None:
         if isinstance(saved, dict) and saved.get('offset') is not None:
@@ -949,12 +981,27 @@ def text(x, y, s, fontdict=None, ax=None, **kwargs):
             x, y = tuple(saved['text'])
         elif not isinstance(saved, dict):
             x, y = saved
+        if isinstance(saved, dict) and saved.get('scale') is not None:
+            scale = float(saved['scale'])
 
     if fontdict:
         kwargs = {**fontdict, **kwargs}
 
+    # База размера — fontsize этого вызова (или rcParams); коэффициент
+    # из json применяется к базе (аналог смещений позиций). Восстановленный
+    # коэффициент запоминается на артисте (_pycasso_scale): повторное
+    # редактирование в новой сессии накапливает масштаб относительно него.
+    try:
+        base_fs = float(kwargs.get('fontsize') or matplotlib.rcParams['font.size'])
+    except (TypeError, ValueError):  # fontsize='large' и т.п.
+        base_fs = float(matplotlib.rcParams['font.size'])
+
     t = InteractiveText(x, y, s, **kwargs)
     t._pycasso_base_text = base
+    t._pycasso_base_fontsize = base_fs
+    if scale is not None:
+        t._pycasso_scale = scale
+        t.set_fontsize(base_fs * scale)
     ax.add_artist(t)
     _state['annotations'].append((t, key))
     return t
@@ -992,6 +1039,13 @@ def _save_positions():
                     entry['tip_offset'] = [0.0, 0.0]
             except Exception:
                 pass  # экзотические единицы — кончик не сохраняем
+        # Изменённый размер — только у объектов, которые тянули за угол
+        # (тикет 02): коэффициент относительно fontsize вызова. Не менявшие
+        # размер объекты поля 'scale' не получают (порог — от численного
+        # шума накопления).
+        sc = getattr(ann, '_pycasso_scale', 1.0)
+        if abs(sc - 1.0) > 1e-9:
+            entry['scale'] = float(sc)
         data[key] = entry
     with open(_state['json_path'], 'w', encoding='utf-8') as f:
         json.dump(data, f, indent=2, ensure_ascii=False)
@@ -1088,6 +1142,19 @@ def _reload_and_apply_positions():
                     pass
         else:
             ann.set_position(tuple(entry))
+        # Изменённый размер (тикет 02): коэффициент относительно базы,
+        # запомненной при создании (_pycasso_base_fontsize). Старые
+        # форматы поля 'scale' не имеют — масштаб остаётся 1.0.
+        # Коэффициент запоминается на артисте (_pycasso_scale), чтобы
+        # повторное редактирование накапливало масштаб от него.
+        if isinstance(entry, dict) and entry.get('scale') is not None:
+            ann._pycasso_scale = float(entry['scale'])
+            base_fs = getattr(ann, '_pycasso_base_fontsize', None)
+            if base_fs is not None:
+                try:
+                    ann.set_fontsize(base_fs * float(entry['scale']))
+                except Exception:
+                    pass
     try:
         plt.gcf().canvas.draw_idle()
     except Exception:

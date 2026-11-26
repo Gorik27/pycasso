@@ -235,9 +235,11 @@ send(canvas, 'close_event')
 leftover = [p for p in fig.artists if getattr(p, '_pycasso_frame', False)]
 assert not leftover, f'рамки остались в фигуре после закрытия: {leftover}'
 
-# json: позиции после правок сохранены (смещения от координат вызова)
+# json: позиции после правок сохранены (смещения от координат вызова);
+# оба объекта тянули за угол — у обоих появился и 'scale' (тикет 02)
 raw = json.load(open('t15.json', encoding='utf-8'))
-assert set(raw['текст A']) == {'offset'} and set(raw['текст B']) == {'offset'}, raw
+assert set(raw['текст A']) == {'offset', 'scale'} and \
+    set(raw['текст B']) == {'offset', 'scale'}, raw
 
 os.remove('t15.json')
 print('TEST15 OK: выделение рамкой, мультивыделение и пропорциональный размер работают')

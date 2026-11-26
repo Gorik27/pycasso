@@ -63,6 +63,8 @@ def _build_plan():
         # --- полностью без окон ---
         ('test_arrow_tip.py', True),
         ('test_backend_detection.py', True),
+        ('test_selection_resize.py', True),
+        ('test_json_size_persistence.py', True),
         # --- нужен Tk (окно редактора/TkAgg; тесты закрывают его сами) ---
         ('test_bare_editor_geom.py', tk or no_tk),
         ('test_bare_editor_drag.py', tk or no_tk),
