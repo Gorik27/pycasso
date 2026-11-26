@@ -348,12 +348,24 @@ class _SelectionModel:
         return None
 
     def handle_at(self, px, py):
-        """(oid, corner) углового маркера ЛЮБОГО выделенного объекта."""
+        """(oid, corner) углового маркера ЛЮБОГО выделенного объекта.
+
+        Маркеры рисуются в углах РАМКИ (bbox + выступ _SEL_PAD), поэтому
+        и захват считается от тех же точек — за нарисованный квадрат
+        можно потянуть ровно там, где он нарисован.
+        """
         for oid in self.selection:
-            for name, (cx, cy) in self._corners(self.objects[oid]).items():
+            for name, (cx, cy) in self._corners(
+                    self._padded(self.objects[oid])).items():
                 if ((px - cx) ** 2 + (py - cy) ** 2) <= _SEL_HANDLE_GRAB ** 2:
                     return (oid, name)
         return None
+
+    @classmethod
+    def _padded(cls, o):
+        return {'x': o['x'] - _SEL_PAD, 'y': o['y'] - _SEL_PAD,
+                'w': o['w'] + 2 * _SEL_PAD, 'h': o['h'] + 2 * _SEL_PAD,
+                'px': o['px'], 'py': o['py']}
 
     def pointer_down(self, px, py, ctrl):
         hit = self.hit_object(px, py)
@@ -498,12 +510,21 @@ class _SelectionController:
         setattr(fig, '_pycasso_selection', self)
 
         canvas = fig.canvas
-        self.cids = [
-            canvas.mpl_connect('button_press_event', self._on_press),
-            canvas.mpl_connect('motion_notify_event', self._on_motion),
-            canvas.mpl_connect('button_release_event', self._on_release),
-            canvas.mpl_connect('draw_event', self._on_draw),
-        ]
+        # Подписки храним парами (canvas, cid) — правило §7.10 AGENTS.md
+        # (не голый cid). НАМЕРЕННО не через _connect_once: атрибут-метка
+        # на фигуре пережил бы сессию и заблокировал бы повторный
+        # interactive() в том же процессе (новому контроллеру нужны СВОИ
+        # подписки). Во всех ветках редактора контроллер создаётся уже на
+        # финальном canvas (переносы бэкендов происходят до его создания),
+        # а disconnect() снимает подписки при закрытии окна.
+        self.cids = [(canvas,
+                      canvas.mpl_connect('button_press_event', self._on_press)),
+                     (canvas,
+                      canvas.mpl_connect('motion_notify_event', self._on_motion)),
+                     (canvas,
+                      canvas.mpl_connect('button_release_event', self._on_release)),
+                     (canvas,
+                      canvas.mpl_connect('draw_event', self._on_draw))]
 
     # ------ связь артисты <-> модель ------
 
@@ -651,6 +672,7 @@ class _SelectionController:
     def _apply_scale(self, f):
         ratio = f / self._scale_f_prev
         self._scale_f_prev = f
+        snap = self.model.scale_snapshot or {}
         for oid in self.model.selection:
             art = self.arts.get(oid)
             o = self.model.objects.get(oid)
@@ -661,6 +683,27 @@ class _SelectionController:
                 fs = art.get_fontsize() * ratio
                 if fs >= 1.0:
                     art.set_fontsize(fs)
+            except Exception:
+                pass
+            # Точная фиксация противоположного угла: bbox текста при
+            # смене fontsize растёт вокруг базовой линии (метрики шрифта
+            # масштабируются не идеально пропорционально), поэтому после
+            # масштабирования дотягиваем позицию на дельту между
+            # желаемым и фактическим углом рамки.
+            s = snap.get('items', {}).get(oid)
+            corner = snap.get('corner')
+            if s is None or corner is None:
+                continue
+            try:
+                renderer = self.fig.canvas.get_renderer()
+                bb = self._text_bbox(art, renderer)
+                rect = {'x': bb.x0, 'y': bb.y0, 'w': bb.width, 'h': bb.height}
+                actual = self.model._corners(rect)[self.model._OPPOSITE[corner]]
+                dx = s['anchor'][0] - actual[0]
+                dy = s['anchor'][1] - actual[1]
+                if abs(dx) > 0.05 or abs(dy) > 0.05:
+                    x, y = art.get_transform().transform(art.get_position())
+                    self._set_pos_px(art, (x + dx, y + dy))
             except Exception:
                 pass
 
@@ -729,9 +772,9 @@ class _SelectionController:
         return {'rect': rect, 'handles': handles}
 
     def disconnect(self):
-        for cid in self.cids:
+        for c, cid in self.cids:
             try:
-                self.fig.canvas.mpl_disconnect(cid)
+                c.mpl_disconnect(cid)
             except Exception:
                 pass
         for fr in self.frames.values():

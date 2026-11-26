@@ -75,6 +75,17 @@ def fs(art):
     return art.get_fontsize()
 
 
+PAD = 6.0  # выступ рамки за bbox (pycasso _SEL_PAD)
+
+
+def pad_corner(corner, bb):
+    """Угол РАМКИ (bbox + PAD) — там нарисован квадратный маркер."""
+    x, y, w, h = bb
+    cx = x - PAD if 'w' in corner else x + w + PAD
+    cy = y - PAD if 'n' in corner else y + h + PAD
+    return (cx, cy)
+
+
 def deselect():
     send(canvas, 'button_press_event', 400, 50)
     send(canvas, 'button_release_event', 400, 50)
@@ -142,8 +153,10 @@ send(canvas, 'button_release_event', ca[0] + 30, ca[1] + 20)
 bb_a = bbox_px(a)
 # в display-пикселях y растёт вверх: угол 'se' модели — правый НИЖНИЙ,
 # противоположный (неподвижный) — левый ВЕРХНИЙ
-se = (bb_a[0] + bb_a[2], bb_a[1])
-anchor_fixed = (bb_a[0], bb_a[1] + bb_a[3])
+se = pad_corner('se', bb_a)
+# display-координаты: y растёт вверх, поэтому model-'se' — визуально
+# правый-ВЕРХНИЙ, противоположный (неподвижный) — левый-НИЖНИЙ (x0, y0)
+anchor_fixed = (bb_a[0], bb_a[1])
 f_target = 2.0
 target = (anchor_fixed[0] + (se[0] - anchor_fixed[0]) * f_target,
           anchor_fixed[1] + (se[1] - anchor_fixed[1]) * f_target)
@@ -157,7 +170,7 @@ ratio_h = bb_a2[3] / bb_a[3]
 assert abs(ratio_w - ratio_h) < 0.05, f'растяжение непропорционально: {ratio_w} vs {ratio_h}'
 assert abs(ratio_w - f_target) < 0.15, f'коэффициент не тот: {ratio_w}'
 assert abs(fs(a) / fs0 - f_target) < 0.15, f'fontsize не масштабировался: {fs0} -> {fs(a)}'
-anchor_after = (bb_a2[0], bb_a2[1] + bb_a2[3])
+anchor_after = (bb_a2[0], bb_a2[1])
 assert abs(anchor_after[0] - anchor_fixed[0]) < 1.5 and \
        abs(anchor_after[1] - anchor_fixed[1]) < 1.5, \
     f'неподвижный угол поплыл: {anchor_fixed} -> {anchor_after}'
@@ -173,13 +186,16 @@ send(canvas, 'button_release_event', *cb3, key='control')
 assert set(ctl.model.selection) == {0, 1}, f'мультивыделение потерялось: {ctl.model.selection}'
 
 bb_a3 = bbox_px(a)
-anchor_a = (bb_a3[0], bb_a3[1] + bb_a3[3])     # nw-угол A (левый верхний)
-anchor_b = (bb_b3[0], bb_b3[1] + bb_b3[3])     # nw-угол B
+anchor_a = (bb_a3[0], bb_a3[1])     # model-nw: левый-нижний угол A
+anchor_b = (bb_b3[0], bb_b3[1])     # и угол B
 fsa, fsb = fs(a), fs(b)
-corner = (bb_b3[0] + bb_b3[2], bb_b3[1])       # тянем за se-угол B
+corner = pad_corner('se', bb_b3)               # тянем за se-угол рамки B
 f_target = 1.5
-target = (anchor_b[0] + (corner[0] - anchor_b[0]) * f_target,
-          anchor_b[1] + (corner[1] - anchor_b[1]) * f_target)
+# коэффициент считается от ОБЩЕЙ рамки группы: противоположный угол
+# (min x, min y) по обоим объектам
+g_anchor = (min(bb_a3[0], bb_b3[0]), min(bb_a3[1], bb_b3[1]))
+target = (g_anchor[0] + (corner[0] - g_anchor[0]) * f_target,
+          g_anchor[1] + (corner[1] - g_anchor[1]) * f_target)
 send(canvas, 'button_press_event', *corner)
 send(canvas, 'motion_notify_event', *target)
 send(canvas, 'button_release_event', *target)
@@ -190,8 +206,8 @@ rb = bb_b4[2] / bb_b3[2]
 assert abs(ra - rb) < 0.05, f'коэффициенты у объектов разные: {ra} vs {rb}'
 assert abs(ra - f_target) < 0.15, f'общий коэффициент не тот: {ra}'
 assert abs(fs(a) / fsa - fs(b) / fsb) < 0.05, 'fontsize масштабировался разными коэффициентами'
-anchor_a4 = (bb_a4[0], bb_a4[1] + bb_a4[3])
-anchor_b4 = (bb_b4[0], bb_b4[1] + bb_b4[3])
+anchor_a4 = (bb_a4[0], bb_a4[1])
+anchor_b4 = (bb_b4[0], bb_b4[1])
 assert abs(anchor_a4[0] - anchor_a[0]) < 1.5 and abs(anchor_a4[1] - anchor_a[1]) < 1.5, \
     f'якорь A сместился: {anchor_a} -> {anchor_a4}'
 assert abs(anchor_b4[0] - anchor_b[0]) < 1.5 and abs(anchor_b4[1] - anchor_b[1]) < 1.5, \
@@ -203,7 +219,7 @@ bb_b5 = bbox_px(b)
 cb5 = center_px(bb_b5)
 send(canvas, 'button_press_event', *cb5)
 send(canvas, 'button_release_event', *cb5)
-se5 = (bb_b5[0] + bb_b5[2], bb_b5[1])
+se5 = pad_corner('se', bb_b5)
 nw5 = (bb_b5[0], bb_b5[1] + bb_b5[3])
 # тянем угол ДАЛЕКО за противоположный угол — сильное сжатие (и попытка
 # «перевернуть»): f утоплен на MIN_SIZE, размеры не могут стать <= 0
