@@ -56,7 +56,7 @@ pycasso_pyplot/            ← ВЕСЬ проект — эта папка, он
 │   └── __init__.py        # вся библиотека, 1321 строка, единственный файл кода
 ├── tests/                 # тесты; вынесены из pycasso/, чтобы пакет оставался чистым
 │   ├── run_all.py         # раннер: сводка PASS/FAIL/SKIP, tmp-папка на тест
-│   └── test_*.py          # 17 тестов (см. раздел 9)
+│   └── test_*.py          # 19 тестов (см. раздел 9)
 ├── example.py             # демо: тексты + аннотации со стрелками
 ├── pyproject.toml         # имя pycasso-pyplot, версия 0.1.0, matplotlib>=3.8
 ├── README.md              # краткая заметка об установке
@@ -561,7 +561,7 @@ Qt-теста; нет matplotlib_inline — `test_inline_backend`. Код воз
 (`python tests\test_arrow_tip.py`) — но его артефакты (`t*.json`)
 появятся в текущем каталоге.
 
-### Состав (17 тестов)
+### Состав (19 тестов)
 
 - Совсем без окон: `test_arrow_tip` (drag кончика + JSON + совместимость
   форматов), `test_backend_detection` (бывш. `test_plta.py`: детекция
@@ -587,14 +587,21 @@ Qt-теста; нет matplotlib_inline — `test_inline_backend`. Код воз
   `test_fallback_backend` (запасной путь switch_backend + восстановление
   геометрии; открывает TkAgg-окно — то есть НЕ «без GUI», вопреки ранним
   записям), `test_tk_terminal_show` (терминальный TkAgg-сценарий с
-  plt.show() целиком).
+  plt.show() целиком), `test_pyplot_undo_redo` (Ctrl+Z/Ctrl+Y в
+  pyplot-ветке на TkAgg: canvas-путь через синтетику `KeyEvent`,
+  Tk-путь через `event_generate('<Control-z>')` в живом mainloop,
+  мультивыделение одним шагом, очистка истории при закрытии; тикет 03
+  keyboard-history, см. §16).
 - Нужен Tk + `matplotlib_inline`: `test_inline_backend` (имитация
   Spyder; тоже открывает окно bare-редактора, а не «без GUI»).
 - Нужен Qt: `test_qt_terminal` (Esc + фиксация окна на QtAgg),
   `test_qt_show_e2e` (настоящий `QKeyEvent(Escape)` в живом цикле
   событий после `plt.show(block=True)` — максимально близко к
   пользователю; берёт имена того биндинга, который установлен:
-  PyQt5/PyQt6/PySide6, у Qt6 enum-имена с префиксом).
+  PyQt5/PyQt6/PySide6, у Qt6 enum-имена с префиксом),
+  `test_pyplot_undo_redo_qt` (настоящий `QKeyEvent(Ctrl+Z)` в живом
+  цикле событий отменяет drag; Esc закрывает окно и очищает историю;
+  тикет 03 keyboard-history, см. §16).
 
 Числа «Тест N» в docstring-ах — историческая нумерация итераций
 разработки (есть повторы, напр. два «Теста 5»), а не порядок запуска.
@@ -621,10 +628,14 @@ Qt-теста; нет matplotlib_inline — `test_inline_backend`. Код воз
 
 ### Статус
 
-`PASS 17 / FAIL 0 / SKIP 0` — проверено на реальном рабочем столе
-пользователя 2026-11-26 (Windows, экран 1920×1080; conda-env `pip`:
-Python 3.13.7, matplotlib 3.10.8, Tk 8.6, PyQt6; все 17 тестов через
-`tests/run_all.py`, включая `test_undo_redo`). Историческая сводка из
+`PASS 18 / FAIL 0 / SKIP 0` при прогоне 19 тестов ПООТДЕЛЬНО из каталога
+проекта (DSH-песочница не пускает раннер — §8; `test_backend_detection`
+не запускается из песочницы, его вины в изменениях нет) — реальный
+рабочий стол пользователя 2026-11-26 (Windows, экран 1920×1080; conda-env
+`pip`: Python 3.13.7, matplotlib 3.10.8, Tk 8.6, PyQt6), включая новые
+`test_pyplot_undo_redo` (Тест 18) и `test_pyplot_undo_redo_qt` (Тест 19).
+Полный раннер `tests/run_all.py` после тикета 03 прогнать в обычном
+терминале. Историческая сводка из
 песочницы z.ai (до скачивания): 12 тестов под Xvfb + Tk, 2 Qt-теста с
 `QT_QPA_PLATFORM=offscreen` (PyQt5, xcb в среде отсутствовал).
 
@@ -812,8 +823,8 @@ pyplot-ветку, где автозакрытия нет, и процесс ж�
   незакрытый снимок.
 - Клавиатура: в bare-редакторе `root.bind_all('<Control-z>')`,
   `<Control-Shift-Z>`, `<Control-y>` — уровень приложения, как Esc
-  (§6.6), с `'break'`. В pyplot-ветке undo/redo-клавиши НЕ вешались
-  (тикет требует только bare-редактор), но сама история пишется и там.
+  (§6.6), с `'break'`. С тикета 03 (§16) undo/redo-клавиши вешаются и в
+  pyplot-ветке.
 - После undo/redo — `_history_refresh()`: синхронизация рамок
   (`fig._pycasso_selection` → `_sync_all` + `_refresh_frames`) и
   `draw_idle()` по всем фигурам сессии.
@@ -882,3 +893,41 @@ DSH-песочницы не запускается — известное огр
 `tempfile.mkdtemp`); полный раннер прогнать в обычном терминале.
 Ручной прогон `example.py` (Esc → json нет; Enter → json есть) не
 выполнялся — единственный незакрытый пункт критериев приёмки.
+
+## 16. Ctrl+Z / Ctrl+Y в pyplot-ветке (тикет 03 keyboard-history)
+
+Постановка: `.scratch/keyboard-history/issues/03-undo-redo-pyplot-branch.md`.
+История — ПЕРЕИСПОЛЬЗОВАНИЕ компонента тикета 01 (`_editor_history`,
+§14), отдельной реализации нет. Реализовано в
+`pycasso/__init__.py` (`_bind_history_keys_to_windows`, вызывается из
+`_enable_drag_and_save` — общей обвязки pyplot-ветки, subprocess-редактора
+и запасного пути; bare-редактор к ней не обращается, у него свой bind_all).
+
+- Клавиатура — та же пара механизмов, что и у Esc (§6.6): Tk — bind на
+  Toplevel (`<Control-z>`, `<Control-y>`, `<Control-Z>`/`<Control-Shift-Z>`
+  — Shift-дубли redo; набор выровнен с bare-редактором), с `'break'`;
+  любой GUI-бэкенд — `key_press_event` на canvas (мапа mpl: 'ctrl+z',
+  'ctrl+y', 'ctrl+shift+z'). Подписка — парой `(canvas, cid)` через
+  `_connect_once` с меткой `fig._pycasso_hist_cid`: повторный вызов не
+  дублирует, смена canvas при переносах лечится автоматически. Дубликаты
+  Tk-биндов — флагом `win._pycasso_hist_bound` на окне (как у Esc).
+- `_enable_drag_and_save` сбрасывает историю при открытии (как bare) и в
+  `on_close` — история не переживает закрытие окна: Ctrl+Z/Ctrl+Y после
+  close ничего не делают. Пустая история безвредна.
+- Деградация Tk-биндингов печатает причину (§11): остаётся работать
+  canvas-путь `key_press_event`.
+- Ревью-замечания отклонены осознанно: общий helper для
+  `_bind_escape_to_windows`/`_bind_history_keys_to_windows` не
+  извлекался — семантики разные (Esc закрывает окно через plt.close,
+  история — нет), дублирование каркаса из ~10 строк в однофайловом
+  пакете дешевле абстракции (§7.16).
+
+Тесты: `tests/test_pyplot_undo_redo.py` («Тест 18», TkAgg: canvas-путь —
+синтетика `KeyEvent` через `canvas.callbacks.process`; Tk-путь —
+`event_generate('<Control-z>')` в живом mainloop при фокусе на окне;
+мультивыделение одним шагом; история очищается закрытием по Esc) и
+`tests/test_pyplot_undo_redo_qt.py` («Тест 19», QtAgg, стиль
+`test_qt_show_e2e`: настоящий `QKeyEvent(Ctrl+Z, 'z')` постится canvas'у
+после входа в живой цикл событий). Оба проходят на рабочем столе
+пользователя (Windows, mpl 3.10.8) 2026-11-26. Ручной прогон `example.py`
+мышью не выполнялся — единственный незакрытый пункт критериев приёмки.

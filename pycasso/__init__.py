@@ -1267,6 +1267,9 @@ def _enable_drag_and_save():
 
     # Новая сессия редактора: история undo/redo не переживает окно.
     _editor_history.reset()
+    # Ctrl+Z/Ctrl+Y в pyplot-ветке (тикет 03 keyboard-history) —
+    # два механизма, как у Esc; переиспользуется история тикета 01.
+    _bind_history_keys_to_windows()
 
     fig = plt.gcf()
     saved = [False]
@@ -1282,12 +1285,16 @@ def _enable_drag_and_save():
         # остались в фигуре и не попали в последующий savefig
         for c in controllers:
             c.disconnect()
+        # История undo/redo не переживает закрытие окна редактора:
+        # после close Ctrl+Z/Ctrl+Y больше ничего не делают.
+        _editor_history.reset()
 
     fig.canvas.mpl_connect('close_event', on_close)
     print("[pycasso] Перетащите аннотации/текст (и кончики стрелок — рядом "
           "с остриём) и закройте окно (или нажмите Esc) для сохранения. "
           "Клик выделяет объект рамкой, тяните за угловые квадраты — "
-          "пропорциональное растягивание; Ctrl+клик — мультивыделение.")
+          "пропорциональное растягивание; Ctrl+клик — мультивыделение. "
+          "Ctrl+Z/Ctrl+Y — отмена/повтор последнего действия.")
 
 
 def _reload_and_apply_positions():
@@ -1723,6 +1730,57 @@ def _bind_escape_to_windows():
 _bind_escape_to_tk_windows = _bind_escape_to_windows
 
 
+def _bind_history_keys_to_windows():
+    """
+    Ctrl+Z / Ctrl+Y в pyplot-ветке редактора (тикет 03 keyboard-history):
+    backend уже интерактивный (обычный терминал, subprocess-редактор или
+    запасной путь). История — общий компонент _editor_history (тикет 01),
+    отдельной реализации здесь нет.
+
+    Клавиатура — та же пара механизмов, что и у Esc (§6.6):
+    1) Tk: bind на сам Toplevel — срабатывает при любом фокусе.
+    2) ЛЮБОЙ GUI-backend (Tk/Qt/wx/gtk): key_press_event на canvas;
+       canvas получает фокус при показе окна. В мапе mpl: 'ctrl+z',
+       'ctrl+y' (+ 'ctrl+shift+z' — привычный дубль redo).
+
+    Подписка на canvas — только парой (canvas, cid) через _connect_once
+    (метка на фигуре): повторный interactive() в том же процессе не
+    дублирует обработчики, смена canvas при переносах между backend'ами
+    лечится автоматически.
+    """
+    from matplotlib import _pylab_helpers
+    for mng in _pylab_helpers.Gcf.get_all_fig_managers():
+        fig = mng.canvas.figure
+
+        win = getattr(mng, 'window', None)
+        if (win is not None and hasattr(win, 'bind')
+                and not getattr(win, '_pycasso_hist_bound', False)):
+            def _mk(handler):
+                def _on_tk(event):
+                    handler()
+                    return 'break'  # не пропускаем событие дальше по bindtags
+                return _on_tk
+
+            try:
+                win.bind('<Control-z>', _mk(_editor_history.undo))
+                win.bind('<Control-y>', _mk(_editor_history.redo))
+                win.bind('<Control-Z>', _mk(_editor_history.redo))  # Shift-дубль
+                win.bind('<Control-Shift-Z>', _mk(_editor_history.redo))
+                win._pycasso_hist_bound = True
+            except Exception as e:
+                print(f"[pycasso] Ctrl+Z/Ctrl+Y на Tk-окне недоступны "
+                      f"({type(e).__name__}: {e}) — остаётся key_press_event.")
+
+        def _on_key(event):
+            key = event.key or ''
+            if key == 'ctrl+z':
+                _editor_history.undo()
+            elif key == 'ctrl+y' or key == 'ctrl+shift+z':
+                _editor_history.redo()
+
+        _connect_once(fig, 'key_press_event', _on_key, '_pycasso_hist_cid')
+
+
 def _install_resize_guard(fig):
     """
     Страховка на ЛЮБОМ GUI-backend: если окно всё же оказалось не того
@@ -2116,7 +2174,8 @@ def _run_bare_editor():
         return 'break'
 
     root.bind_all('<Control-z>', _on_undo)
-    root.bind_all('<Control-Shift-Z>', _on_redo)  # привычный дубль redo
+    root.bind_all('<Control-Z>', _on_redo)        # Shift-дубль (паритет
+    root.bind_all('<Control-Shift-Z>', _on_redo)  # с pyplot-веткой)
     root.bind_all('<Control-y>', _on_redo)
 
     def _check_geometry():

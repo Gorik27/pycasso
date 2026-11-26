@@ -78,9 +78,11 @@ def _build_plan():
         ('test_figure_dpi500.py', tk or no_tk),
         ('test_oversized_fig.py', tk or no_tk),
         ('test_tk_terminal_show.py', tk or no_tk),
+        ('test_pyplot_undo_redo.py', tk or no_tk),
         # --- нужен Qt ---
         ('test_qt_terminal.py', qt or 'нет PyQt/PySide'),
         ('test_qt_show_e2e.py', qt or 'нет PyQt/PySide'),
+        ('test_pyplot_undo_redo_qt.py', qt or 'нет PyQt/PySide'),
     ]
 
 
