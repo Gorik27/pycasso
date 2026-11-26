@@ -24,6 +24,8 @@ with open(os.path.join(ENV, 'fakegui', 'backend.py'), 'w') as f:
         # Фейковый интерактивный backend: без дисплея.
         # plt.show(block=True) "показывает окно" и сразу эмулирует его
         # закрытие -> close_event -> сохранение json (как настоящий GUI).
+        # Тикет 04: закрытие без метки = отмена; автозакрытие трактуем
+        # как Enter (сохранение), как _PYCASSO_AUTOCLOSE_MS в живых окнах.
         from matplotlib import _pylab_helpers
         from matplotlib.backends.backend_agg import FigureCanvasAgg
         from matplotlib.backend_bases import FigureManagerBase, CloseEvent
@@ -37,6 +39,7 @@ with open(os.path.join(ENV, 'fakegui', 'backend.py'), 'w') as f:
         class Show:
             def __call__(self, *args, block=None):
                 for mng in list(_pylab_helpers.Gcf.get_all_fig_managers()):
+                    mng.canvas.figure._pycasso_close_save = True
                     CloseEvent('close_event', mng.canvas)._process()
                     _pylab_helpers.Gcf.destroy(mng)
 

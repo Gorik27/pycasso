@@ -216,6 +216,8 @@ send(canvas, 'button_release_event', cx, cy)
 assert len(hist.undo_stack) == 0, 'клик без движения попал в историю'
 
 # --- 8) после undo сохранение в json учитывает текущее состояние ----------
+# Тикет 04: закрытие без метки = отмена; имитируем Enter (сохранение).
+fig._pycasso_close_save = True
 send(canvas, 'close_event')
 raw = json.load(open('t17.json', encoding='utf-8'))
 # undo группового перемещения учтён: смещение в json равно фактическому

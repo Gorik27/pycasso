@@ -56,6 +56,7 @@ try:
     from PyQt5.QtGui import QKeyEvent
     from PyQt5.QtWidgets import QApplication
     KEYPRESS, KEY_Z, KEY_ESC = QEvent.KeyPress, Qt.Key_Z, Qt.Key_Escape
+    KEY_RET = Qt.Key_Return
     CTRL, NOMOD = Qt.ControlModifier, Qt.NoModifier
 except ImportError:
     try:
@@ -68,6 +69,7 @@ except ImportError:
         from PySide6.QtWidgets import QApplication
     KEYPRESS = QEvent.Type.KeyPress
     KEY_Z, KEY_ESC = Qt.Key.Key_Z, Qt.Key.Key_Escape
+    KEY_RET = Qt.Key.Key_Return
     CTRL, NOMOD = Qt.KeyboardModifier.ControlModifier, \
         Qt.KeyboardModifier.NoModifier
 
@@ -76,11 +78,12 @@ def press_ctrl_z():
     # text='z' + ControlModifier -> matplotlib сгенерирует key 'ctrl+z'
     ev = QKeyEvent(KEYPRESS, KEY_Z, CTRL, 'z')
     QApplication.postEvent(canvas, ev)
-    QTimer.singleShot(400, press_esc)
+    QTimer.singleShot(400, press_ret)
 
 
-def press_esc():
-    ev = QKeyEvent(KEYPRESS, KEY_ESC, NOMOD)
+def press_ret():
+    # закрытие с сохранением (Enter, тикет 04) — выходим из show
+    ev = QKeyEvent(KEYPRESS, KEY_RET, NOMOD)
     QApplication.postEvent(canvas, ev)
 
 
@@ -90,13 +93,14 @@ plt.show(block=True)           # настоящий show из скрипта п�
 
 assert a.get_position() == p0, \
     f'QKeyEvent Ctrl+Z не отменил drag: {a.get_position()} != {p0}'
-# Esc закрыл окно, история очищена
+# Enter закрыл окно (с сохранением, тикет 04), история очищена
 assert hist.undo() is False and hist.redo() is False, \
     'история пережила закрытие окна'
-assert os.path.exists('t19.json'), 'json не записан при закрытии по Esc'
+assert os.path.exists('t19.json'), 'json не записан при закрытии по Enter'
 data = json.load(open('t19.json', encoding='utf-8'))
 assert 'текст A' in data
 
 os.remove('t19.json')
 print('TEST19 OK: pyplot-ветка QtAgg — настоящий QKeyEvent(Ctrl+Z) в живом '
-      'цикле событий отменил drag; Esc закрыл окно и очистил историю')
+      'цикле событий отменил drag; Enter закрыл окно с сохранением и '
+      'очистил историю')

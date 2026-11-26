@@ -231,6 +231,8 @@ assert bb_b6[2] >= 18 - 1.0 and bb_b6[3] >= 18 - 1.0, \
     f'минимальный размер нарушен: {bb_b6[2]:.1f}x{bb_b6[3]:.1f}'
 
 # --- 8) close_event: рамки — временные artists, в фигуре не остаются ----
+# Тикет 04: закрытие без метки = отмена; имитируем Enter (сохранение).
+fig._pycasso_close_save = True
 send(canvas, 'close_event')
 leftover = [p for p in fig.artists if getattr(p, '_pycasso_frame', False)]
 assert not leftover, f'рамки остались в фигуре после закрытия: {leftover}'

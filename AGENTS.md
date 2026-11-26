@@ -56,7 +56,7 @@ pycasso_pyplot/            ← ВЕСЬ проект — эта папка, он
 │   └── __init__.py        # вся библиотека, 1321 строка, единственный файл кода
 ├── tests/                 # тесты; вынесены из pycasso/, чтобы пакет оставался чистым
 │   ├── run_all.py         # раннер: сводка PASS/FAIL/SKIP, tmp-папка на тест
-│   └── test_*.py          # 19 тестов (см. раздел 9)
+│   └── test_*.py          # 20 тестов (см. раздел 9)
 ├── example.py             # демо: тексты + аннотации со стрелками
 ├── pyproject.toml         # имя pycasso-pyplot, версия 0.1.0, matplotlib>=3.8
 ├── README.md              # краткая заметка об установке
@@ -561,7 +561,7 @@ Qt-теста; нет matplotlib_inline — `test_inline_backend`. Код воз
 (`python tests\test_arrow_tip.py`) — но его артефакты (`t*.json`)
 появятся в текущем каталоге.
 
-### Состав (19 тестов)
+### Состав (20 тестов)
 
 - Совсем без окон: `test_arrow_tip` (drag кончика + JSON + совместимость
   форматов), `test_backend_detection` (бывш. `test_plta.py`: детекция
@@ -591,7 +591,12 @@ Qt-теста; нет matplotlib_inline — `test_inline_backend`. Код воз
   pyplot-ветке на TkAgg: canvas-путь через синтетику `KeyEvent`,
   Tk-путь через `event_generate('<Control-z>')` в живом mainloop,
   мультивыделение одним шагом, очистка истории при закрытии; тикет 03
-  keyboard-history, см. §16).
+  keyboard-history, см. §16), `test_escape_pinned_tkagg` (Esc/крестик —
+  отмена, Enter — сохранение в pyplot-окне; 4 раунда; тикет 04
+  keyboard-history, см. §17), `test_subprocess_esc_enter` (subprocess-
+  редактор: Esc в ребёнке — родитель не применяет позиции, Enter —
+  применяет; реальный дочерний процесс + exec-ветка
+  `_run_editor_subprocess`; тикет 04, см. §17).
 - Нужен Tk + `matplotlib_inline`: `test_inline_backend` (имитация
   Spyder; тоже открывает окно bare-редактора, а не «без GUI»).
 - Нужен Qt: `test_qt_terminal` (Esc + фиксация окна на QtAgg),
@@ -628,14 +633,16 @@ Qt-теста; нет matplotlib_inline — `test_inline_backend`. Код воз
 
 ### Статус
 
-`PASS 18 / FAIL 0 / SKIP 0` при прогоне 19 тестов ПООТДЕЛЬНО из каталога
-проекта (DSH-песочница не пускает раннер — §8; `test_backend_detection`
-не запускается из песочницы, его вины в изменениях нет) — реальный
-рабочий стол пользователя 2026-11-26 (Windows, экран 1920×1080; conda-env
-`pip`: Python 3.13.7, matplotlib 3.10.8, Tk 8.6, PyQt6), включая новые
-`test_pyplot_undo_redo` (Тест 18) и `test_pyplot_undo_redo_qt` (Тест 19).
-Полный раннер `tests/run_all.py` после тикета 03 прогнать в обычном
-терминале. Историческая сводка из
+`PASS 20 / FAIL 0 / SKIP 0` — полный раннер `tests/run_all.py`, реальный
+рабочий стол пользователя 2026-11-27 (Windows, экран 1920×1080; conda-env
+`pip`: Python 3.13.7, matplotlib 3.10.8, Tk 8.6, PyQt6; из DSH-сессии
+раннер запускается разовой командой с полным доступом — §8). Включая
+новые `test_escape_pinned_tkagg` (переписан), `test_subprocess_esc_enter`
+(Тест 20), обновлённые `test_tk_terminal_show`/`test_qt_terminal`/
+`test_qt_show_e2e` под семантику тикета 04 (§17). Нюанс среды: живое
+нажатие Ctrl+Z в Tk недоступно при русской раскладке (`no keycode for
+keysym "z"`) — `test_pyplot_undo_redo` детектирует и пропускает его
+осознанно (§17). Историческая сводка из
 песочницы z.ai (до скачивания): 12 тестов под Xvfb + Tk, 2 Qt-теста с
 `QT_QPA_PLATFORM=offscreen` (PyQt5, xcb в среде отсутствовал).
 
@@ -846,8 +853,8 @@ pyplot-ветку, где автозакрытия нет, и процесс ж�
 
 Постановка: `.scratch/keyboard-history/issues/02-esc-enter-close-bare-editor.md`.
 Новая семантика закрытия bare-редактора (`pycasso/__init__.py`,
-`_run_bare_editor`; pyplot-ветка и subprocess-редактор — НЕ тронуты,
-там Esc/крестик по-прежнему сохраняют):
+`_run_bare_editor`; pyplot-ветка и subprocess-редактор получили ту же
+семантику позже — тикет 04, см. §17):
 
 - **Enter — выход с сохранением** (`_save_positions`, json как раньше);
   **Esc и крестик окна — отмена**: json не пишется, а состояние всех
@@ -925,9 +932,77 @@ DSH-песочницы не запускается — известное огр
 Тесты: `tests/test_pyplot_undo_redo.py` («Тест 18», TkAgg: canvas-путь —
 синтетика `KeyEvent` через `canvas.callbacks.process`; Tk-путь —
 `event_generate('<Control-z>')` в живом mainloop при фокусе на окне;
-мультивыделение одним шагом; история очищается закрытием по Esc) и
+мультивыделение одним шагом; история очищается закрытием окна) и
 `tests/test_pyplot_undo_redo_qt.py` («Тест 19», QtAgg, стиль
 `test_qt_show_e2e`: настоящий `QKeyEvent(Ctrl+Z, 'z')` постится canvas'у
 после входа в живой цикл событий). Оба проходят на рабочем столе
 пользователя (Windows, mpl 3.10.8) 2026-11-26. Ручной прогон `example.py`
 мышью не выполнялся — единственный незакрытый пункт критериев приёмки.
+
+## 17. Esc/Enter/крестик в pyplot-ветке и subprocess-режиме (тикет 04 keyboard-history)
+
+Постановка: `.scratch/keyboard-history/issues/04-esc-enter-pyplot-branch.md`.
+Семантика тикета 02 (§15) распространена на pyplot-ветку
+(`_enable_drag_and_save` — общая обвязка pyplot-ветки, subprocess-редактора
+и запасного пути) и subprocess-редактор.
+
+- Общий компонент отката: функции снимка тикета 02 вынесены из
+  `_run_bare_editor` на уровень модуля — `_snapshot_annotation_state()` /
+  `_restore_annotation_state(snaps)`; bare-редактор их вызывает, дубликата
+  нет. Снимок берётся в `_enable_drag_and_save` ДО `enable_dragging()`.
+- Различение причины закрытия — метка на фигуре `fig._pycasso_close_save`
+  (True=сохранить, False=отмена): Esc/Enter-обработчики из
+  `_bind_escape_to_windows` ставят метку ДО `plt.close(fig)`, окно
+  закрывается тем же путём `close_event`, что и крестик; `on_close`
+  читает метку: True → `_save_positions()`, иначе (крестик, `plt.close`
+  без метки, Esc) → откат артистов из снимка. Метка СНИМАЕТСЯ в
+  `on_close` после чтения и сбрасывается на входе в
+  `_enable_drag_and_save` — иначе Enter прошлой сессии на той же фигуре
+  превратил бы крестик новой в сохранение (найдено ревью; регрессию
+  ловит раунд D `test_escape_pinned_tkagg`). Механизмы клавиш — те же
+  два, что у Esc (§6.6): Tk `bind('<Escape>'/'<Return>'/'<KP_Enter>')`
+  на Toplevel + `key_press_event` ('escape'/'enter'; KP_Enter mpl
+  приводит к 'enter') на canvas. Метка `win._pycasso_esc_bound` охраняет
+  оба бинда.
+- Автозакрытие `_PYCASSO_AUTOCLOSE_MS` теперь и в pyplot-ветке
+  (= Enter): таймер matplotlib `fig.canvas.new_timer` (живёт в цикле
+  событий GUI, отдельный поток/Tk-корень не нужен), `single_shot`.
+- Subprocess: откат происходит в ребёнке, поэтому родитель в
+  `_run_editor_subprocess` сравнивает json БАЙТОВО до/после
+  (`_read_json_bytes`); без изменений — `_reload_and_apply_positions`
+  НЕ вызывается, печатается «Редактор закрыт без сохранения (отмена)».
+  Ограничение осознанное: Enter без фактических правок даст
+  побайтно тот же файл — родитель пропустит перезагрузку, что
+  семантически эквивалентно (позиции идентичны), отличается только
+  сообщение.
+- `_install_show_restore` не тронут: dpi/размер возвращаются после
+  блокирующего show в обоих сценариях (тесты 9/8/10 проверяют).
+
+Тесты: `test_escape_pinned_tkagg` (Тест 6, переписан: 4 раунда —
+Esc отмена, `plt.close` отмена, Enter сохранение, крестик после
+Enter-сессии снова отмена), `test_tk_terminal_show` (Тест 9: раунд
+Esc — отмена без json + раунд Enter — сохранение, оба через настоящий
+`plt.show(block=True)`), `test_qt_terminal` (Тест 8: Esc по
+key_press_event — отмена, Enter — сохранение), `test_qt_show_e2e`
+(Тест 10: раунд `QKeyEvent(Escape)` — отмена, раунд `QKeyEvent(Return)`
+— сохранение, живой цикл Qt), НОВЫЙ `test_subprocess_esc_enter`
+(Тест 20: реальные дочерние процессы `python child.py` с
+`_PYCASSO_INTERACTIVE=1`, TkAgg-окно закрывается Esc/Enter; плюс ветка
+самого `_run_editor_subprocess` с exec-ребёнком как в
+`test_backend_detection`). Закрытие с сохранением в старых Agg-тестах
+(`test_arrow_tip`, `test_undo_redo`, `test_json_size_persistence`,
+`test_selection_resize`, fakegui в `test_backend_detection`,
+`test_fallback_backend`) теперь помечается `fig._pycasso_close_save =
+True` перед close_event — «закрытие без метки = отмена».
+
+Урок среды: `event_generate('<Control-z>')` и живое нажатие Ctrl+Z в
+Tk работают только при латинской `z` в текущей раскладке; при русской
+Tk отвечает `no keycode for keysym "z"` (Esc/Return от раскладки не
+зависят). `test_pyplot_undo_redo` проверяет доступность keysym через
+`win.tk.call('tk', 'keysymtokeycode', 'z')` и пропускает живое нажатие,
+если его нет (сам факт bind на Toplevel проверяется всегда; undo
+покрыт canvas-путём).
+
+Статус тикета: done; полный раннер `PASS 20 / FAIL 0 / SKIP 0` на
+рабочем столе пользователя 2026-11-27 (Windows, mpl 3.10.8, conda-env
+`pip`). Ручной прогон `example.py` мышью не выполнялся.

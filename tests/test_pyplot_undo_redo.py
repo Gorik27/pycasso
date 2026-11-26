@@ -8,7 +8,7 @@ keyboard-history): backend уже GUI, редактор = plt.show().
   mainloop, при фокусе на окне, а не на canvas;
 - подписка хранится парой (canvas, cid); повторная привязка не дублирует;
 - мультивыделение откатывается ОДНИМ шагом;
-- история очищается при закрытии окна (Esc): undo после close — пуст.
+- история очищается при закрытии окна (Enter): undo после close — пуст.
 """
 import os, sys, json
 for k in ('_PYCASSO_AUTOCLOSE_MS', '_PYCASSO_DEBUG_GEOM'):
@@ -115,6 +115,21 @@ assert a.get_position() != p_tk0
 
 win = canvas.manager.window
 assert win is not None
+# Привязка истории на Toplevel зарегистрирована (Tk-путь, §6.6).
+assert getattr(win, '_pycasso_hist_bound', False), 'bind истории не установлен'
+assert win.bind('<Control-z>'), 'пустой скрипт bind <Control-z>'
+assert win.bind('<Return>'), 'пустой скрипт bind <Return> (тикет 04)'
+
+# Живое нажатие <Control-z> воспроизводимо только при латинской 'z' в
+# текущей раскладке (на русской keysym 'z' недоступен: Tk отвечает
+# 'no keycode for keysym "z"'; Esc/Enter от раскладки не зависят).
+try:
+    win.tk.call('tk', 'keysymtokeycode', 'z')
+    can_press_z = True
+except Exception:
+    can_press_z = False
+print(f'layout check: keysym z {"доступен" if can_press_z else "НЕдоступен"}')
+
 result = {}
 
 
@@ -125,14 +140,17 @@ def in_mainloop():
         win.focus_force()
         win.update_idletasks()
         win.update()
-        win.event_generate('<Control-z>')
-        result['undone'] = (a.get_position() == p_tk0)
+        if can_press_z:
+            win.event_generate('<Control-z>')
+            result['undone'] = (a.get_position() == p_tk0)
+        else:
+            result['undone'] = None  # проверяется canvas-путём выше
     except Exception as e:
         result['undone'] = False
         result['err'] = repr(e)
-    # закрываем окно (Esc = сохранение) — выходим из show
+    # закрываем окно с сохранением (Enter, тикет 04) — выходим из show
     try:
-        win.event_generate('<Escape>')
+        win.event_generate('<Return>')
     except Exception:
         pass
 
@@ -140,12 +158,13 @@ def in_mainloop():
 win.after(600, in_mainloop)
 plt.show(block=True)             # настоящий show из скрипта пользователя
 
-assert result.get('undone') is True, \
-    f'Tk bind <Control-z> не сработал: {result}'
+if can_press_z:
+    assert result.get('undone') is True, \
+        f'Tk bind <Control-z> не сработал: {result}'
 # история очищена закрытием окна: undo/redo больше ничего не делают
 assert hist.undo() is False and hist.redo() is False, \
     'история пережила закрытие окна'
-assert os.path.exists('t18.json'), 'json не записан при закрытии по Esc'
+assert os.path.exists('t18.json'), 'json не записан при закрытии по Enter'
 data = json.load(open('t18.json', encoding='utf-8'))
 assert 'текст A' in data and 'текст B' in data
 

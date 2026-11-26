@@ -22,7 +22,11 @@ pycasso._pick_interactive_backend = lambda: 'TkAgg'
 orig_show = plt.show
 def fake_show(*a, **k):
     mng = fig.canvas.manager
-    mng.window.after(1200, mng.window.destroy)
+    def autoclose():
+        # автозакрытие = Enter (тикет 04): без метки close_event — отмена
+        fig._pycasso_close_save = True
+        mng.window.destroy()
+    mng.window.after(1200, autoclose)
     return orig_show(*a, **k)
 plt.show = fake_show
 

@@ -94,6 +94,8 @@ bb_a_ed = bbox_in(a, fig1)
 assert abs(a.get_fontsize() / 10.0 - 2.0) < 0.15, \
     f'fontsize в редакторе не вырос вдвое: {a.get_fontsize()}'
 
+# Тикет 04: закрытие без метки = отмена; имитируем Enter (сохранение).
+fig1._pycasso_close_save = True
 send(canvas1, 'close_event')  # сохранение
 
 raw = json.load(open('t16.json', encoding='utf-8'))
@@ -141,6 +143,7 @@ pycasso._enable_drag_and_save()
 canvas2 = fig2.canvas
 canvas2.draw()
 scale_object(fig2, a2, 1.5)   # дожали ×1.5 поверх восстановленных ×2
+fig2._pycasso_close_save = True  # тикет 04: эквивалент Enter
 send(canvas2, 'close_event')
 raw2 = json.load(open('t16.json', encoding='utf-8'))
 assert abs(raw2['текст A']['scale'] - 3.0) < 0.2, \

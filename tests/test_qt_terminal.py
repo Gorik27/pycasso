@@ -64,19 +64,35 @@ cur = tuple(round(float(v), 2) for v in fig.get_size_inches())
 assert cur == (10.0, 5.0), f'resize-guard не вернул дюймы: {cur}'
 print('ok: resize-guard вернул figsize', cur)
 
-# 4) Esc через key_press_event закрывает окно тем же путём, что крестик
-from matplotlib.backend_bases import KeyEvent
+# 4) Esc через key_press_event — ОТМЕНА (тикет 04): окно закрывается,
+#    json не пишется, артисты откатываются к состоянию на входе
+from matplotlib.backend_bases import KeyEvent, MouseEvent
+p0 = tuple(ann.get_position())
+ann.set_position((0.7, 0.7))   # правка до закрытия: должно быть откачано
 ke = KeyEvent('key_press_event', fig.canvas, 'escape', 10, 10)
 fig.canvas.callbacks.process('key_press_event', ke)
-assert SAVE_CALLS == [1], f'сохранений {len(SAVE_CALLS)}, ожидался 1'
+assert SAVE_CALLS == [], f'Esc записал json: сохранений {len(SAVE_CALLS)}'
+assert not os.path.exists('t8.json'), 'Esc создал json'
 assert _pylab_helpers.Gcf.get_num_fig_managers() == 0, 'окно не закрылось по Esc'
+assert tuple(ann.get_position()) == p0, \
+    f'Esc не откатил аннотацию: {ann.get_position()} != {p0}'
+print('ok: Esc закрыл окно (QtAgg) без записи json, артист откатан')
+
+# 5) Enter через key_press_event — сохранение (те же два механизма, тикет 04)
+pycasso._reattach_figs([fig])          # окно закрыто -> менеджера нет
+assert fig.canvas.manager is not None
+SAVE_CALLS.clear()
+pycasso.interactive()
+ke = KeyEvent('key_press_event', fig.canvas, 'enter', 10, 10)
+fig.canvas.callbacks.process('key_press_event', ke)
+assert SAVE_CALLS == [1], f'сохранений {len(SAVE_CALLS)}, ожидался 1'
 data = json.load(open('t8.json', encoding='utf-8'))
 assert 'точка Q' in data, 'нет ключа в json'
-print('ok: Esc закрыл окно (QtAgg), json =', data['точка Q'])
+print('ok: Enter сохранил json =', data['точка Q'])
 
-# 5) обёртка plt.show установлена: после закрытия окна (block=True) dpi/размер
+# 6) обёртка plt.show установлена: после закрытия окна (block=True) dpi/размер
 #    будут возвращены (сам show в offscreen не гоняем — его восстановление
 #    проверяет тест 9 на TkAgg)
 assert getattr(plt.show, '_pycasso_restores', False), 'plt.show не обёрнут восстановлением'
 
-print('TEST8 OK: QtAgg-терминал — Esc работает, размеры зафиксированы')
+print('TEST8 OK: QtAgg-терминал — Esc отмена / Enter сохранение, размеры зафиксированы')
