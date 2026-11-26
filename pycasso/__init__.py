@@ -1,0 +1,1321 @@
+"""
+pycasso — интерактивное редактирование подписей на графиках matplotlib.
+
+Первый запуск скрипта:
+    pycasso.figure('plotname', dpi=500)  # как plt.figure, но инициализирует сессию
+    ...
+    pycasso.text(...) / pycasso.annotate(...)   # подписи для правки
+    pycasso.interactive()
+    plt.show()
+открывается окно редактора: подписи перетаскиваются мышью, закрытие окна
+(крестик или Esc) сохраняет позиции в plotname.json. У аннотаций со
+стрелкой (annotate с arrowprops) мышью двигается и кончик стрелки —
+хвататься курсором надо рядом с остриём.
+
+Повторные запуски (interactive() закомментирован) рисуют статично по
+сохранённым позициям — точно как было выровнено.
+"""
+
+import os
+import sys
+import json
+import warnings
+import subprocess
+
+
+def _get_unhooked_popen():
+    """
+    Возвращает оригинальный subprocess.Popen, обходя перехват в Spyder.
+    (Нужен только для запасного subprocess-режима.)
+    """
+    try:
+        from spydercustomize import SubprocessPopen
+    except ImportError:
+        return subprocess.Popen
+    else:
+        try:
+            return SubprocessPopen.__bases__[0]
+        except Exception:
+            return subprocess.Popen
+
+
+def _env(*names, default=None):
+    """Значение первой существующей переменной окружения (для совместимости
+    имён со старыми версиями библиотеки)."""
+    for n in names:
+        v = os.environ.get(n)
+        if v is not None:
+            return v
+    return default
+
+
+# ---- Критично: до импорта pyplot задаём backend для subprocess-редактора ----
+_INTERACTIVE_MODE = _env('_PYCASSO_INTERACTIVE', '_PLTA_INTERACTIVE') == '1'
+if _INTERACTIVE_MODE:
+    os.environ.setdefault('MPLBACKEND', _env('_PYCASSO_BACKEND',
+                                             '_PLTA_BACKEND', default='TkAgg'))
+
+# ---- Служебные настройки (для тестов/диагностики; в обычной работе не нужны) ----
+# _PYCASSO_AUTOCLOSE_MS=N  — закрыть окно редактора автоматически через N мс;
+# _PYCASSO_DEBUG_GEOM=1    — печатать figsize/dpi/размер canvas во время правки.
+# (старые имена _PLTA_* тоже читаются)
+try:
+    _AUTOCLOSE_MS = int(_env('_PYCASSO_AUTOCLOSE_MS', '_PLTA_AUTOCLOSE_MS',
+                             default='0') or 0)
+except ValueError:
+    _AUTOCLOSE_MS = 0
+_DEBUG_GEOM = _env('_PYCASSO_DEBUG_GEOM', '_PLTA_DEBUG_GEOM') == '1'
+
+import matplotlib
+import matplotlib.pyplot as plt
+from matplotlib.text import Annotation, Text
+
+# ---------------------------------------------------------------------------
+# Backend'ы, которые умеют открывать настоящие интерактивные окна.
+#
+# КЛЮЧЕВОЙ МОМЕНТ: в Spyder (и Jupyter) matplotlib.get_backend() возвращает
+# 'module://matplotlib_inline.backend_inline' — это inline-режим: фигуры
+# рендерятся статичными картинками в консоль/панель Plots, окна он открыть
+# не может. Прежняя версия библиотеки считала его "интерактивным" (строка не
+# попадала в _STATIC_BACKENDS), поэтому interactive() в Spyder уходил в ветку
+# "backend уже интерактивный", просто вешал drag на inline-картинку, а до
+# subprocess-редактора дело даже не доходило. Поэтому все манипуляции с
+# CREATE_NEW_CONSOLE, startupinfo и pythonw.exe ничего и не меняли.
+#
+# ВАЖНО: на машине со Spyder почти всегда установлен PyQt/PySide, поэтому
+# в обычном ТЕРМИНАЛЕ matplotlib по умолчанию выбирает QtAgg (Qt имеет
+# приоритет над Tk при auto-разрешении backend'а). Все ветки "backend уже
+# интерактивный" обязаны работать не только с Tk.
+# ---------------------------------------------------------------------------
+_GUI_BACKENDS = {
+    'qtagg', 'qt5agg', 'qt6agg', 'qtcairo',
+    'tkagg', 'tkcairo',
+    'wxagg', 'wx', 'wxcairo',
+    'gtk3agg', 'gtk3cairo', 'gtk4agg', 'gtk4cairo',
+    'macosx',
+}
+
+_state = {
+    'name': None,
+    'json_path': None,
+    'annotations': [],   # [(annotation, key), ...]
+    'saved': {},         # {key: [x, y]} либо {key: {'text': [x, y], 'tip': [x, y]}}
+    'counter': {},       # для уникальных ключей при дублях текста
+}
+
+
+# ---------- Классы аннотации и текста ----------
+
+class _InteractiveMixin:
+    """Общий интерфейс перетаскивания для Annotation и Text."""
+
+    def enable_dragging(self):
+        if self._draggable is None:
+            self._draggable = _Draggable(self)
+
+    def disable_dragging(self):
+        if self._draggable is not None:
+            self._draggable.disconnect()
+            self._draggable = None
+
+
+class InteractiveAnnotation(_InteractiveMixin, Annotation):
+    def __init__(self, text, xy, xytext=None, **kwargs):
+        if 'textcoords' not in kwargs:
+            kwargs['textcoords'] = 'data'
+        super().__init__(text, xy, xytext=xytext, **kwargs)
+        self._draggable = None
+        # Закреплён ли кончик стрелки (его перетащили мышью или взяли из
+        # json): закреплённые кончики сохраняются в json как {'text': ...,
+        # 'tip': ...} и при следующих запусках ставятся в сохранённую точку.
+        # Нетронутый кончик остаётся динамическим (из аргумента xy вызова).
+        self._pycasso_tip_pinned = False
+
+
+class InteractiveText(_InteractiveMixin, Text):
+    """Обычный plt.text, который умеет перетаскиваться мышью."""
+
+    def __init__(self, x, y, text, **kwargs):
+        super().__init__(x, y, text, **kwargs)
+        self._draggable = None
+
+
+class _Draggable:
+    # Радиус (px канваса), в котором клик возле острия захватывает КОНЧИК
+    # стрелки, а не текст. Дальше от острия клик по стрелке/тексту двигает
+    # текст, как и раньше.
+    TIP_GRAB_PX = 12
+
+    def __init__(self, ann):
+        self.ann = ann
+        # press: ('text', (x0, y0), xp, yp) — тянем текст (позицию артиста);
+        #        ('tip', (x0, y0), (xp, yp)) — тянем кончик стрелки (ann.xy).
+        self.press = None
+        canvas = ann.figure.canvas
+        self.cids = [
+            canvas.mpl_connect('button_press_event', self._on_press),
+            canvas.mpl_connect('motion_notify_event', self._on_motion),
+            canvas.mpl_connect('button_release_event', self._on_release),
+        ]
+
+    def _event_in_artist_coords(self, event):
+        """
+        Позиция курсора В ТЕХ координатах, в которых артист хранит позицию
+        (get_position/set_position).
+
+        Для Annotation matplotlib при отрисовке сам подставляет transform
+        согласно textcoords (data -> transData, 'axes fraction' -> transAxes),
+        а у обычного Text трансформация — та, что задана при создании
+        (по умолчанию тоже transData). Поэтому берём обратную трансформацию
+        самого артиста: drag одинаково корректно работает для данных,
+        для transform=ax.transAxes, для textcoords='axes fraction' и для
+        текста, лежащего за пределами осей.
+        """
+        try:
+            inv = self.ann.get_transform().inverted()
+            xd, yd = inv.transform((event.x, event.y))
+            return float(xd), float(yd)
+        except Exception:
+            # экзотический/необратимый transform — запасной вариант (data-коорд.)
+            return event.xdata, event.ydata
+
+    # ------ кончик стрелки (ann.xy в системе координат xycoords) ------
+
+    def _tip_display(self):
+        """Текущая позиция кончика (ann.xy) в пикселях канваса или None."""
+        try:
+            renderer = self.ann.figure.canvas.get_renderer()
+            return self.ann._get_position_xy(renderer)
+        except Exception:
+            return None
+
+    def _display_to_xycoords(self, ex, ey):
+        """
+        Пиксели канваса -> те координаты, в которых хранится ann.xy.
+
+        Обратное преобразование к _get_xy_transform — оно поддерживает все
+        варианты xycoords ('data', 'axes fraction', 'figure fraction',
+        точки/пиксели, кортежи, Artist и т.д.). При неудаче
+        (необратимый/экзотический transform) возвращаем None: кончик этой
+        аннотации просто нельзя перетащить, текст тянется как раньше.
+        """
+        try:
+            renderer = self.ann.figure.canvas.get_renderer()
+            tr = self.ann._get_xy_transform(renderer, self.ann.xycoords)
+            x, y = tr.inverted().transform((ex, ey))
+            return float(x), float(y)
+        except Exception:
+            return None
+
+    def _on_press(self, event):
+        if event.x is None or event.y is None:
+            return
+        # 1) Кончик стрелки: клик рядом с остриём имеет приоритет над текстом.
+        if getattr(self.ann, 'arrow_patch', None) is not None:
+            tip = self._tip_display()
+            if tip is not None:
+                grab = self.TIP_GRAB_PX ** 2
+                if (event.x - tip[0]) ** 2 + (event.y - tip[1]) ** 2 <= grab:
+                    target = self._display_to_xycoords(event.x, event.y)
+                    if target is not None:
+                        # Пока тянут кончик, аннотацию не клиппим по осям:
+                        # иначе при выходе острия за пределы осей она
+                        # исчезла бы прямо во время перетаскивания.
+                        try:
+                            self.ann.set_annotation_clip(False)
+                        except Exception:
+                            pass
+                        self.press = ('tip', tuple(self.ann.xy), target)
+                        return
+        # 2) Текст (клик по тексту или по телу стрелки — как раньше).
+        contains, _ = self.ann.contains(event)
+        if not contains:
+            return
+        xd, yd = self._event_in_artist_coords(event)
+        if xd is None or yd is None:
+            return
+        self.press = ('text', self.ann.get_position(), xd, yd)
+
+    def _on_motion(self, event):
+        if self.press is None or event.x is None or event.y is None:
+            return
+        if self.press[0] == 'tip':
+            target = self._display_to_xycoords(event.x, event.y)
+            if target is None:
+                return
+            (x0, y0), (xp, yp) = self.press[1], self.press[2]
+            try:
+                # Двигаем на дельту от начального клика (без прыжка к курсору).
+                self.ann.xy = (x0 + target[0] - xp, y0 + target[1] - yp)
+            except Exception:
+                return
+            self.ann._pycasso_tip_pinned = True
+            self.ann.figure.canvas.draw_idle()
+            return
+        xd, yd = self._event_in_artist_coords(event)
+        if xd is None or yd is None:
+            return
+        (x0, y0), xp, yp = self.press[1], self.press[2], self.press[3]
+        self.ann.set_position((x0 + xd - xp, y0 + yd - yp))
+        self.ann.figure.canvas.draw_idle()
+
+    def _on_release(self, event):
+        self.press = None
+
+    def disconnect(self):
+        for cid in self.cids:
+            self.ann.figure.canvas.mpl_disconnect(cid)
+
+
+# ---------- Публичный API ----------
+
+def init(name):
+    """Инициализация сессии. Загружает plotX.json, если он есть."""
+    _state['name'] = name
+    _state['json_path'] = f"{name}.json"
+    _state['annotations'] = []
+    _state['saved'] = {}
+    _state['counter'] = {}
+
+    if os.path.exists(_state['json_path']):
+        with open(_state['json_path'], 'r', encoding='utf-8') as f:
+            _state['saved'] = json.load(f)
+        print(f"[pycasso] Загружено {len(_state['saved'])} позиций из {_state['json_path']}")
+    else:
+        print(f"[pycasso] Новая сессия '{name}'")
+
+    if _INTERACTIVE_MODE and _is_static_backend():
+        print(
+            "[pycasso] ВНИМАНИЕ: в subprocess-редакторе backend остался статичным "
+            f"({matplotlib.get_backend()}). Убедитесь, что 'import pycasso' стоит "
+            "ДО 'import matplotlib.pyplot' и не вызывайте matplotlib.use('Agg')."
+        )
+
+
+def figure(*args, **kwargs):
+    """Как plt.figure, но num (первый аргумент) инициализирует сессию pycasso.
+
+    pycasso.figure('plotname', dpi=500) — то же, что
+        pycasso.init('plotname') + plt.figure('plotname', dpi=500):
+    позиции подписей будут сохраняться в plotname.json.
+
+    num можно передать и по ключу (pycasso.figure(num='plotname')); если num
+    не задан, сессия не меняется и вызов полностью эквивалентен plt.figure
+    (остальные аргументы — как у plt.figure). Повторный вызов pycasso.figure
+    начинает новую сессию (как повторный pycasso.init): список правимых
+    подписей сбрасывается.
+    """
+    if args:
+        if args[0] is not None:
+            init(args[0])
+    elif kwargs.get('num') is not None:
+        init(kwargs['num'])
+    return plt.figure(*args, **kwargs)
+
+
+def _make_key(text):
+    n = _state['counter'].get(text, 0)
+    _state['counter'][text] = n + 1
+    return text if n == 0 else f"{text}#{n}"
+
+
+def annotate(text, xy, xytext=None, ax=None, **kwargs):
+    """Аналог plt.annotate. Использует сохранённые позиции, если они есть.
+
+    ax — необязательные оси, на которых нарисовать аннотацию (по умолчанию,
+    как у plt.annotate, — текущие оси). Это позволяет подписывать графики
+    на конкретных осях: pycasso.annotate(s, xy, ax=ax3), в том числе на осях
+    twinx/twiny и на нескольких панелях одной фигуры.
+
+    Стрелка (arrowprops): в редакторе можно перетаскивать не только текст,
+    но и кончик стрелки — хвататься курсором рядом с остриём (~12 px).
+    Позиция текста хранится в json как [x, y] (в системе textcoords, как и
+    раньше). Если кончик перетащили (или он уже был в json), аннотация
+    сохраняется словарём {"text": [x, y], "tip": [x, y]}: tip — точка xy
+    в её системе координат (xycoords). Повторный запуск ставит кончик в
+    сохранённую точку; нетронутый кончик остаётся динамическим (берётся из
+    аргумента xy вызова), как и раньше.
+
+    Закреплённый кончик рисуется всегда, даже если вышел за пределы осей
+    (annotation_clip=False, если он не задан явно): иначе аннотация молча
+    исчезла бы при повторном запуске с сохранённой точкой за осями.
+    """
+    if ax is None:
+        ax = plt.gca()
+    key = _make_key(text)
+
+    pin_tip = False
+    saved = _state['saved'].get(key)
+    if saved is not None:
+        if isinstance(saved, dict):
+            if 'tip' in saved:
+                xy = tuple(saved['tip'])
+                pin_tip = True
+            if 'text' in saved:
+                xytext = tuple(saved['text'])
+        else:
+            xytext = tuple(saved)
+    if xytext is None:
+        xlim, ylim = ax.get_xlim(), ax.get_ylim()
+        dx = 0.05 * (xlim[1] - xlim[0])
+        dy = 0.05 * (ylim[1] - ylim[0])
+        xytext = (xy[0] + dx, xy[1] + dy)
+
+    ann = InteractiveAnnotation(text, xy, xytext=xytext, **kwargs)
+    if pin_tip:
+        ann._pycasso_tip_pinned = True
+        if kwargs.get('annotation_clip') is None:
+            ann.set_annotation_clip(False)
+    ax.add_artist(ann)
+    _state['annotations'].append((ann, key))
+    return ann
+
+
+def text(x, y, s, fontdict=None, ax=None, **kwargs):
+    """Аналог plt.text. Использует сохранённую позицию, если она есть.
+
+    ax — необязательные оси, на которых нарисовать текст (по умолчанию,
+    как у plt.text, — текущие оси).
+
+    Ключ в json — сам текст s (как у annotate); при дублях добавляется
+    суффикс '#N'. Позиция хранится в тех координатах, что заданы при
+    вызове: по умолчанию — данные, можно передать и transform (например
+    ax.transAxes) — перетаскивание и сохранение это учитывают.
+    """
+    if ax is None:
+        ax = plt.gca()
+    s = '' if s is None else str(s)
+    key = _make_key(s)
+
+    if key in _state['saved']:
+        x, y = _state['saved'][key]
+
+    if fontdict:
+        kwargs = {**fontdict, **kwargs}
+
+    t = InteractiveText(x, y, s, **kwargs)
+    ax.add_artist(t)
+    _state['annotations'].append((t, key))
+    return t
+
+
+def _save_positions():
+    data = {}
+    for ann, key in _state['annotations']:
+        pos = list(ann.get_position())
+        if (getattr(ann, 'arrow_patch', None) is not None
+                and getattr(ann, '_pycasso_tip_pinned', False)):
+            # У стрелки закреплён кончик — сохраняем и его (в координатах xy).
+            try:
+                data[key] = {'text': pos,
+                             'tip': [float(ann.xy[0]), float(ann.xy[1])]}
+            except Exception:
+                data[key] = pos  # экзотические единицы — кончик не сохраняем
+        else:
+            data[key] = pos
+    with open(_state['json_path'], 'w', encoding='utf-8') as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+    _state['saved'] = data
+    print(f"[pycasso] Сохранено {len(data)} позиций в {_state['json_path']}")
+
+
+def _enable_drag_and_save():
+    """Включает drag и сохранение по close_event (внутри редактора)."""
+    if not _state['annotations']:
+        print("[pycasso] Нет аннотаций/текста для редактирования")
+        return
+    for ann, _ in _state['annotations']:
+        ann.enable_dragging()
+
+    fig = plt.gcf()
+    saved = [False]
+
+    def on_close(event):
+        if saved[0]:
+            return
+        saved[0] = True
+        _save_positions()
+        for ann, _ in _state['annotations']:
+            ann.disable_dragging()
+
+    fig.canvas.mpl_connect('close_event', on_close)
+    print("[pycasso] Перетащите аннотации/текст (и кончики стрелок — рядом "
+          "с остриём) и закройте окно (или нажмите Esc) для сохранения.")
+
+
+def _reload_and_apply_positions():
+    if not os.path.exists(_state['json_path']):
+        return
+    with open(_state['json_path'], 'r', encoding='utf-8') as f:
+        _state['saved'] = json.load(f)
+    for ann, key in _state['annotations']:
+        entry = _state['saved'].get(key)
+        if entry is None:
+            continue
+        if isinstance(entry, dict):
+            if 'text' in entry:
+                ann.set_position(tuple(entry['text']))
+            if ('tip' in entry
+                    and getattr(ann, 'arrow_patch', None) is not None):
+                try:
+                    ann.xy = tuple(entry['tip'])
+                    ann._pycasso_tip_pinned = True
+                except Exception:
+                    pass
+        else:
+            ann.set_position(tuple(entry))
+    try:
+        plt.gcf().canvas.draw_idle()
+    except Exception:
+        pass
+
+
+def _is_static_backend():
+    """
+    True, если текущий backend НЕ умеет открывать интерактивные окна.
+
+    Важно: любой backend вида 'module://...' (inline в Spyder/Jupyter,
+    ipympl и т.п.) считаем статичным — настоящий drag-редактор с окном
+    на нём не работает.
+    """
+    name = matplotlib.get_backend().lower()
+    if name.startswith('module://'):
+        short = name[len('module://'):].rsplit('.', 1)[-1]
+        return short not in _GUI_BACKENDS
+    return name not in _GUI_BACKENDS
+
+
+def _pick_interactive_backend():
+    #for name in ('TkAgg', 'QtAgg', 'Qt5Agg', 'WXAgg', 'MacOSX'):
+    for name in ('QtAgg', 'Qt5Agg', 'TkAgg', 'WXAgg', 'MacOSX'):
+        try:
+            if name == 'TkAgg':
+                import tkinter  # noqa: F401
+            elif name.startswith('Qt'):
+                ok = False
+                for mod in ('PyQt6', 'PyQt5', 'PySide6', 'PySide2'):
+                    try:
+                        __import__(mod)
+                        ok = True
+                        break
+                    except ImportError:
+                        continue
+                if not ok:
+                    continue
+            elif name == 'WXAgg':
+                import wx  # noqa: F401
+            elif name == 'MacOSX' and sys.platform != 'darwin':
+                continue
+            return name
+        except ImportError:
+            continue
+    return None
+
+
+def _find_script():
+    """
+    Путь к запущенному .py-файлу. В Spyder sys.argv[0] обычно корректен,
+    но надёжнее взять __file__ из глобсов модуля, вызвавшего interactive().
+    Идём по стеку вверх и пропускаем собственные модули библиотеки
+    (глубина вызова может быть interactive -> _run_editor_subprocess -> сюда).
+    """
+    own = os.path.abspath(__file__)
+    path = None
+    try:
+        frame = sys._getframe(1)
+        while frame is not None:
+            candidate = frame.f_globals.get('__file__')
+            if candidate and os.path.abspath(candidate) != own:
+                path = candidate
+                break
+            frame = frame.f_back
+    except Exception:
+        pass
+    if not path:
+        path = sys.argv[0] if sys.argv else None
+    return os.path.abspath(path) if path else None
+
+
+def _run_editor_subprocess(backend):
+    """Запасной путь: перезапуск скрипта в отдельном процессе."""
+    script = _find_script()
+    if not script or not script.endswith('.py') or not os.path.exists(script):
+        print(f"[pycasso] subprocess-режим работает только из .py-файла "
+              f"(сейчас: {script!r}).")
+        return
+
+    PopenClass = _get_unhooked_popen()
+
+    env = os.environ.copy()
+    env['_PYCASSO_INTERACTIVE'] = '1'
+    env['_PLTA_INTERACTIVE'] = '1'  # совместимость со старыми копиями
+    env['_PYCASSO_BACKEND'] = backend
+    env['MPLBACKEND'] = backend
+
+    print(f"[pycasso] Открываю интерактивный редактор в отдельном процессе ({backend})…")
+    # Никаких CREATE_NEW_CONSOLE / startupinfo не требуется: GUI-окно создаёт
+    # сам matplotlib в дочернем процессе, и видимость родительской консоли на
+    # него не влияет. Диагностику даёт код возврата ниже.
+    proc = PopenClass([sys.executable, script] + sys.argv[1:], env=env)
+    proc.wait()
+
+    if proc.returncode != 0:
+        print(f"[pycasso] Редактор завершился с ошибкой (код {proc.returncode}). "
+              f"Запустите скрипт в обычном терминале, чтобы увидеть текст ошибки.")
+
+    _reload_and_apply_positions()
+    print(f"[pycasso] Готово. Позиции сохранены в {_state['json_path']}")
+
+
+# ---------- Перенос фигур между backend'ами ----------
+
+# Начиная с matplotlib 3.9 plt.switch_backend() больше не переносит уже
+# открытые фигуры на новый backend, а с 3.10 — просто оставляет их на
+# старом (например Agg) canvas: plt.show() тогда лишь предупреждает
+# "FigureCanvasAgg is non-interactive, and thus cannot be shown" и окна
+# не открывает (в matplotlib <= 3.8 switch_backend переносил фигуры сам).
+# Поэтому переносим фигуры сами — и перед переключением (чтобы matplotlib
+# не закрыл их за нашей спиной), и после него.
+
+def _detach_all_figs():
+    """
+    Снимает все менеджеры фигур с pyplot (Gcf) и возвращает список фигур.
+    У статичных менеджеров destroy() не порождает close_event, так что это
+    безопасно; главное — Gcf пустеет, и switch_backend не закроет фигуры
+    (matplotlib 3.9) и не бросит их на старом canvas (matplotlib 3.10).
+    """
+    from matplotlib import _pylab_helpers
+    figs = []
+    for mng in list(_pylab_helpers.Gcf.get_all_fig_managers()):
+        fig = mng.canvas.figure
+        if all(fig is not f for f in figs):
+            figs.append(fig)
+        try:
+            fig.canvas.manager = None  # как в старом switch_backend
+            _pylab_helpers.Gcf.destroy(mng)
+        except Exception:
+            pass
+    # фигуры без менеджера (например, окно редактора уже закрыли),
+    # на которых остались наши аннотации, тоже нужно вернуть:
+    for ann, _k in _state['annotations']:
+        fig = getattr(ann, 'figure', None)
+        if fig is not None and all(fig is not f for f in figs):
+            figs.append(fig)
+    return figs
+
+
+def _reattach_figs(figs):
+    """Регистрирует фигуры под ТЕКУЩИЙ backend (новые canvas и менеджеры)."""
+    from matplotlib import _pylab_helpers
+    try:
+        backend_mod = plt._get_backend_mod()
+    except Exception as e:
+        print(f"[pycasso] Не удалось получить текущий backend: {e}")
+        return
+    done = []
+    for fig in figs:
+        if any(fig is f for f in done):
+            continue
+        done.append(fig)
+        try:
+            fig.canvas.manager = None
+            _pylab_helpers.Gcf.destroy(fig.number)
+        except Exception:
+            pass
+        try:
+            manager = backend_mod.new_figure_manager_given_figure(fig.number, fig)
+            # _set_new_active_manager — то, чем pyplot "усыновляет" менеджер:
+            # регистрирует в Gcf, ставит _cidgcf, синхронизирует номер и заголовок
+            adopt = getattr(_pylab_helpers.Gcf, "_set_new_active_manager", None)
+            if adopt is not None:
+                adopt(manager)
+            else:
+                _pylab_helpers.Gcf.set_active(manager)
+        except Exception as e:
+            print(f"[pycasso] Не удалось открыть фигуру №{fig.number} "
+                  f"на backend {matplotlib.get_backend()}: {e}")
+
+
+def _annotations_figs_registered():
+    """True, если фигуры с нашими аннотациями сейчас зарегистрированы в pyplot."""
+    from matplotlib import _pylab_helpers
+    managers = _pylab_helpers.Gcf.get_all_fig_managers()
+    ann_figs = [ann.figure for ann, _k in _state['annotations']]
+    return any(mng.canvas.figure is f for mng in managers for f in ann_figs)
+
+
+def _snapshot_figs(figs):
+    """
+    Точный снимок размеров и dpi фигур.
+
+    Реальные GUI-backend'ы при показе окна САМИ меняют фигуру:
+    - на HiDPI-экране figure.dpi умножается на device pixel ratio
+      (backend_bases._set_device_pixel_ratio: fig._set_dpi(ratio * fig._original_dpi));
+    - resizeEvent перезаписывает размер фигуры по фактическому размеру
+      виджета после раскладки окна (backend_qt.resizeEvent:
+      fig.set_size_inches(winch, hinch, forward=False)).
+
+    Поэтому снимок делается ДО переключения backend, а возвращается
+    ПОСЛЕ возврата на исходный backend — тогда фигура отрисовывается
+    (в Plots-панели Spyder / в inline-выводе) ровно в исходных
+    размере и dpi.
+    """
+    snap = []
+    for fig in figs:
+        try:
+            snap.append((fig,
+                         tuple(float(v) for v in fig.get_size_inches()),
+                         float(fig.get_dpi())))
+        except Exception:
+            pass
+    return snap
+
+
+def _restore_fig_geometry(snap):
+    """Возвращает фигурам точные размер и dpi из снимка."""
+    for fig, size, dpi in snap:
+        try:
+            fig.set_size_inches(size[0], size[1], forward=False)
+            fig.set_dpi(dpi)
+        except Exception as e:
+            print(f"[pycasso] Не удалось вернуть исходный размер фигуры: {e}")
+
+
+def _restore_backend(backend_name, snap=None):
+    """Возвращает заданный backend, перенося на него открытые фигуры."""
+    figs = _detach_all_figs()
+    if snap is not None:
+        # Размер/dpi возвращаем, ПОКА фигура без canvas: при следующем
+        # attach канвас запомнит figure._original_dpi = восстановленному dpi
+        # (иначе повторный показ на HiDPI-экране умножит уже испорченный dpi).
+        _restore_fig_geometry(snap)
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=".*backend switching.*")
+        plt.switch_backend(backend_name)
+    _reattach_figs(figs)
+
+
+# ---------- Вписывание окна редактора в экран ----------
+
+def _screen_size():
+    """(ширина, высота) экрана; при неудаче — None.
+
+    Сначала Tk (у него честный размер X-экрана), затем УЖЕ запущенный
+    QApplication Qt — машина может не иметь tkinter, но иметь QtAgg
+    (типичный терминал на машине со Spyder). Свой QApplication не создаём.
+    """
+    try:
+        import tkinter as tk
+        try:
+            r = tk.Tk()
+        except Exception:
+            r = None
+        if r is not None:
+            try:
+                return r.winfo_screenwidth(), r.winfo_screenheight()
+            finally:
+                try:
+                    r.destroy()
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    try:
+        from matplotlib.backends.qt_compat import QtWidgets
+        app = QtWidgets.QApplication.instance()
+        screen = app.primaryScreen() if app is not None else None
+        if screen is not None:
+            g = screen.availableGeometry()
+            return int(g.width()), int(g.height())
+    except Exception:
+        pass
+    return None
+
+
+def _fit_scale(w_px, h_px, sw, sh, extra_w=16, extra_h=88):
+    """
+    Коэффициент вписывания окна размером w_px x h_px в экран sw x sh.
+    extra_h — запас на заголовок окна и панель задач, extra_w — на рамки.
+    """
+    if w_px <= 0 or h_px <= 0 or sw <= 0 or sh <= 0:
+        return 1.0
+    s = min(1.0, (sw - extra_w) / w_px, (sh - extra_h) / h_px)
+    return max(0.05, s)
+
+
+def _shrink_message(w_px, h_px, sw, sh, s, D, D_new):
+    print(f"[pycasso] Фигура {round(w_px)}x{round(h_px)} px не влезает в экран "
+          f"({sw}x{sh}); в окне редактора показываю с масштабом {s:.0%} "
+          f"(dpi {D:.0f} -> {D_new:.0f}). Пропорции рендера при этом НЕ "
+          f"меняются (всё масштабируется одинаково), исходные dpi и размер "
+          f"будут возвращены после закрытия окна.")
+
+
+def _shrink_figs_to_screen(figs, extra_h=140):
+    """
+    Уменьшает dpi фигур так, чтобы окно (figsize * dpi) влезло в экран.
+
+    ЗАЧЕМ: если figsize*dpi больше рабочей области экрана, оконная система
+    (или сам Tk через wm maxsize) ОБРЕЗАЕТ окно, <Configure>/resizeEvent
+    переписывает fig.set_size_inches() под обрезанный размер — и раскладка
+    в редакторе искажается: оси становятся меньше в дюймах при том же dpi,
+    текст (заданный в пунктах) выглядит крупнее относительно графика, и
+    позиции, выровненные в таком окне, не совпадают с финальным рендером.
+
+    Уменьшение dpi масштабирует ВСЁ (и оси, и текст, и линии) одинаково,
+    поэтому пропорции картинки в редакторе точно равны пропорциям финального
+    рендера. Сохраняемые позиции (data/axes/points) от dpi не зависят.
+    Исходные dpi и размер возвращает _restore_fig_geometry(snap).
+    """
+    scr = _screen_size()
+    if scr is None:
+        return
+    sw, sh = scr
+    for fig in figs:
+        try:
+            Wf, Hf = (float(v) for v in fig.get_size_inches())
+            D = float(fig.get_dpi())
+            s = _fit_scale(Wf * D, Hf * D, sw, sh, extra_h=extra_h)
+            if s < 0.999:
+                fig.set_dpi(D * s)
+                _shrink_message(Wf * D, Hf * D, sw, sh, s, D, D * s)
+        except Exception:
+            continue
+
+
+# ---------- Выход по Esc из pyplot-окон и страховка размеров ----------
+
+def _connect_once(fig, signal, handler, attr):
+    """mpl_connect ОДИН раз на ТЕКУЩИЙ canvas фигуры.
+
+    Метка хранится парой (canvas, cid): после переносов между backend'ами
+    canvas заменяется на новый, и подписку надо делать заново — иначе
+    обработчик останется на мёртвом canvas'е.
+    """
+    prev = getattr(fig, attr, None)
+    if prev is not None and prev[0] is fig.canvas:
+        return
+    try:
+        cid = fig.canvas.mpl_connect(signal, handler)
+        setattr(fig, attr, (fig.canvas, cid))
+    except Exception:
+        pass
+
+
+def _bind_escape_to_windows():
+    """
+    Выход по Esc из pyplot-окон редактора (backend уже интерактивный:
+    обычный терминал, subprocess-режим или запасной путь с переключением
+    backend'а). plt.close(fig) закрывает окно тем же путём, что и крестик:
+    matplotlib шлёт close_event, на который подписана _enable_drag_and_save,
+    поэтому позиции сохраняются одинаково.
+
+    Два механизма — взаимно дополняющие, дубликаты исключены метками:
+    1) Tk: bind('<Escape>') на сам Toplevel — срабатывает независимо от
+       того, на каком виджете фокус (canvas, toolbar), даже если канвасу
+       вообще не отдавали фокус.
+    2) ЛЮБОЙ GUI-backend (Tk/Qt/wx/gtk): mpl_connect('key_press_event').
+       Канвас получает клавиатурный фокус при показе окна (Tk: focus_set()
+       в show(); Qt: StrongFocus + setFocus() в менеджере), поэтому Esc
+       доходит и там, где bind на Toplevel недоступен — в частности на
+       QtAgg, типичном для терминала на машине со Spyder.
+    """
+    from matplotlib import _pylab_helpers
+    for mng in _pylab_helpers.Gcf.get_all_fig_managers():
+        fig = mng.canvas.figure
+
+        win = getattr(mng, 'window', None)
+        if (win is not None and hasattr(win, 'bind')
+                and not getattr(win, '_pycasso_esc_bound', False)):
+            try:
+                win.bind('<Escape>',
+                         lambda event, f=fig: plt.close(f))
+                win._pycasso_esc_bound = True
+            except Exception:
+                pass
+
+        def _on_key(event, f=fig):
+            if event.key == 'escape':
+                plt.close(f)
+
+        _connect_once(fig, 'key_press_event', _on_key, '_pycasso_esc_cid')
+
+
+# совместимость со старыми версиями/тестами
+_bind_escape_to_tk_windows = _bind_escape_to_windows
+
+
+def _install_resize_guard(fig):
+    """
+    Страховка на ЛЮБОМ GUI-backend: если окно всё же оказалось не того
+    размера (обрезка оконной системой, тайлинг-WM, HiDPI-пересчёты),
+    GUI-backend в resizeEvent переписал бы fig.set_size_inches() по
+    фактическому размеру канваса — раскладка в редакторе стала бы
+    отличаться от финального рендера. Обработчик resize_event возвращает
+    точные дюймы.
+
+    dpi при этом НЕ трогаем: его изменение на показе окна
+    (devicePixelRatio у Qt, масштаб Windows у Tk) — равнопропорциональное
+    масштабирование всего рендера, а не искажение раскладки.
+    """
+    try:
+        target = tuple(float(v) for v in fig.get_size_inches())
+    except Exception:
+        return
+
+    def _on_resize(event, f=fig, t=target):
+        try:
+            cur = tuple(float(v) for v in f.get_size_inches())
+            if abs(cur[0] - t[0]) > 0.02 or abs(cur[1] - t[1]) > 0.02:
+                f.set_size_inches(t[0], t[1], forward=False)
+                if _DEBUG_GEOM:
+                    print(f"[pycasso][geom] resize_event: {cur} -> {t}")
+        except Exception:
+            pass
+
+    _connect_once(fig, 'resize_event', _on_resize, '_pycasso_guard_cid')
+
+
+def _pin_non_tk_window(mng, scr):
+    """
+    Фиксация окна НЕ-Tk GUI-backend'а (основной случай — QtAgg, типичный
+    для терминала на машине со Spyder; API окна Qt-подобный).
+
+    У Qt на показе окна figure.dpi умножается на devicePixelRatio (HiDPI),
+    resizeEvent канваса переписывает размер фигуры, а окно крупнее экрана
+    обрезается — раскладка искажается. После старта процесса HiDPI-скейлинг
+    Qt отключить нельзя, но можно: уменьшить dpi до вписывания в экран,
+    выставить окну точный размер (canvas + toolbar) и запретить его менять
+    (setFixedSize — аналог resizable(False, False)), плюс resize-guard.
+    """
+    fig = mng.canvas.figure
+    win = getattr(mng, 'window', None)
+    try:
+        tb = getattr(mng, 'toolbar', None)
+        tb_h = int(tb.sizeHint().height()) if tb is not None else 0
+    except Exception:
+        tb_h = 0
+    try:
+        Wf, Hf = (float(v) for v in fig.get_size_inches())
+        D = float(fig.get_dpi())
+        s = 1.0
+        if scr is not None:
+            s = _fit_scale(Wf * D, Hf * D, scr[0], scr[1], extra_h=88 + tb_h)
+        if s < 0.999:
+            fig.set_dpi(D * s)
+            _shrink_message(Wf * D, Hf * D, scr[0], scr[1], s, D, D * s)
+        dpi_eff = float(fig.get_dpi())
+        w = int(round(Wf * dpi_eff))
+        h = int(round(Hf * dpi_eff)) + tb_h
+        if win is not None:
+            try:
+                win.resize(w, h)
+            except Exception:
+                pass
+            try:
+                win.setFixedSize(w, h)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    _install_resize_guard(fig)
+
+
+def _pin_interactive_window_geometry():
+    """
+    Фиксирует геометрию для случая, когда backend УЖЕ интерактивный
+    (subprocess-редактор или обычный запуск из терминала: TkAgg/QtAgg/
+    wx/gtk): окно тогда открывает сам plt.show(), а GUI-backend на показе
+    окна умеет менять фигуру: Tk на Windows при <Map> умножает fig.dpi на
+    масштаб экрана (125/150%), Qt — на devicePixelRatio, при изменении
+    размера окна оба перезаписывают figsize, а окно крупнее экрана
+    обрезается до рабочей области. Что можно — фиксируем:
+
+    - Tk: отключаем обработчик <Map> (dpi не растёт), запрещаем изменение
+      размеров окна и при необходимости уменьшаем dpi, чтобы окно влезло
+      в экран без обрезки (пропорции сохраняются);
+    - Qt и остальные: то же самое доступными средствами окна
+      (resize/setFixedSize — у QMainWindow это работает), плюс
+      resize-guard на канвасе;
+    - на всякий случай resize-guard ставится и Tk-фигурам.
+
+    Здесь же вешаем выход по Esc на окна (см. _bind_escape_to_windows) —
+    на ЛЮБЫХ GUI-backend'ах, не только Tk.
+    """
+    from matplotlib import _pylab_helpers
+    scr = _screen_size()
+    for mng in _pylab_helpers.Gcf.get_all_fig_managers():
+        canvas = mng.canvas
+        fig = canvas.figure
+        tkc = getattr(canvas, '_tkcanvas', None)
+        if tkc is None:
+            _pin_non_tk_window(mng, scr)
+            continue
+        try:
+            tkc.unbind('<Map>')  # FigureCanvasTk._update_device_pixel_ratio
+        except Exception:
+            pass
+        try:
+            tb = getattr(mng, 'toolbar', None)
+            tb_h = int(tb.winfo_reqheight()) if tb is not None else 0
+            Wf, Hf = (float(v) for v in fig.get_size_inches())
+            D = float(fig.get_dpi())
+            s = 1.0
+            if scr is not None:
+                s = _fit_scale(Wf * D, Hf * D, scr[0], scr[1],
+                               extra_h=88 + tb_h)
+            if s < 0.999:
+                fig.set_dpi(D * s)
+                _shrink_message(Wf * D, Hf * D, scr[0], scr[1], s, D, D * s)
+            dpi_eff = float(fig.get_dpi())
+            w = int(round(Wf * dpi_eff))
+            h = int(round(Hf * dpi_eff) + tb_h)  # + высота toolbar'а
+            mng.window.geometry(f"{w}x{h}")
+            mng.window.resizable(False, False)
+        except Exception:
+            pass
+        _install_resize_guard(fig)
+    _bind_escape_to_windows()
+
+
+def _install_show_restore(snap):
+    """
+    После закрытия окна (plt.show с block=True) GUI-backend успел поменять
+    dpi и/или размер фигур (HiDPI-масштаб, вписывание в экран). Возвращаем
+    исходные значения, чтобы последующие savefig()/рендеры в ЭТОМ же
+    запуске шли в исходном размере.
+
+    plt.show оборачивается один раз; при block=False ничего не делаем —
+    окно ещё открыто, восстанавливать нельзя (восстановит следующий
+    блокирующий show).
+    """
+    if getattr(plt.show, '_pycasso_restores', False):
+        return
+    orig_show = plt.show
+
+    def _show_and_restore(*args, **kwargs):
+        blocked = kwargs.get('block', not matplotlib.is_interactive())
+        try:
+            result = orig_show(*args, **kwargs)
+        finally:
+            if blocked:
+                _restore_fig_geometry(snap)
+                plt.show = orig_show
+        return result
+
+    _show_and_restore._pycasso_restores = True
+    plt.show = _show_and_restore
+
+
+def _run_bare_editor():
+    """
+    Редактор в СОБСТВЕННОМ окне Tk — основной путь на статичном backend'е
+    (Agg, а в Spyder/Jupyter — inline 'module://matplotlib_inline...').
+
+    Почему в этом окне не меняются размер и dpi фигуры (в отличие от
+    показа через GUI-backend):
+    - backend pyplot вообще не переключается, фигура не переносится между
+      canvas'ами;
+    - у canvas нет toolbar и не включается device-pixel-ratio (на Windows
+      Tk при <Map> умножает fig.dpi на масштаб экрана 125/150%) — dpi не
+      меняется вовсе;
+    - окно создаётся ровно в пикселях фигуры (figsize * dpi), делается
+      неизменяемым и не содержит ничего, кроме canvas, поэтому <Configure>
+      возвращает те же дюймы — figsize тоже не меняется. Относительные
+      размеры всех объектов в окне редактора точно такие же, как при
+      финальном построении.
+
+    Если figsize * dpi БОЛЬШЕ экрана, окно неизбежно обрежется оконной
+    системой и раскладка исказится. Поэтому в этом случае fig.dpi временно
+    уменьшается на коэффициент вписывания: картинка в редакторе — точный
+    уменьшенный аналог финального рендера (все пропорции совпадают),
+    а исходные dpi/размер возвращаются после закрытия окна из снимка.
+
+    Выход: крестик в заголовке любого окна ИЛИ клавиша Esc — обе ведут
+    к on_close() (сохранение позиций, отключение drag, выход из mainloop).
+    Esc вешается через bind_all, поэтому срабатывает, где бы ни был фокус.
+
+    Возвращает True, если окно реально отработало.
+    """
+    try:
+        import tkinter as tk
+        from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+    except Exception as e:
+        print(f"[pycasso] Tk недоступен ({type(e).__name__}: {e}) — "
+              f"использую запасной путь с переключением backend.")
+        return False
+
+    # Фигуры, на которых лежат наши аннотации.
+    figs = []
+    for ann, _k in _state['annotations']:
+        f = getattr(ann, 'figure', None)
+        if f is not None and all(f is not g for g in figs):
+            figs.append(f)
+    if not figs:
+        return False
+
+    snap = _snapshot_figs(figs)
+
+    try:
+        root = tk.Tk()
+    except Exception as e:
+        print(f"[pycasso] Не удалось открыть Tk-окно ({type(e).__name__}: {e}) — "
+              f"использую запасной путь с переключением backend.")
+        return False
+
+    # Как и сам matplotlib при показе окна: если GUI ещё не запущен,
+    # включаем DPI-awareness (Windows), чтобы окно на экранах с масштабом
+    # 125/150% было чётким и занимало ровно figsize*dpi физических пикселей.
+    try:
+        from matplotlib import cbook as _cbook
+        if _cbook._get_running_interactive_framework() is None:
+            _cbook._setup_new_guiapp()
+            from matplotlib import _c_internal_utils
+            _c_internal_utils.Win32_SetProcessDpiAwareness_max()
+    except Exception:
+        pass
+
+    sw = root.winfo_screenwidth()
+    sh = root.winfo_screenheight()
+
+    windows = []   # (fig, win, ожидаемые px, целевые figsize/dpi)
+    for i, fig in enumerate(figs):
+        Wf, Hf = (float(v) for v in fig.get_size_inches())
+        D = float(fig.get_dpi())
+        # Вписываем окно в экран: при нехватке места временно уменьшаем dpi
+        # (пропорции рендера не меняются, исходные значения вернёт snap).
+        s = _fit_scale(Wf * D, Hf * D, sw, sh)
+        if s < 0.999:
+            fig.set_dpi(D * s)
+            _shrink_message(Wf * D, Hf * D, sw, sh, s, D, D * s)
+        dpi_eff = float(fig.get_dpi())
+        w_px, h_px = Wf * dpi_eff, Hf * dpi_eff
+
+        win = root if i == 0 else tk.Toplevel(master=root)
+        canvas = FigureCanvasTkAgg(fig, master=win)
+        # 1) Отключаем умножение fig.dpi на масштаб экрана (Windows).
+        try:
+            canvas._tkcanvas.unbind('<Map>')
+        except Exception:
+            pass
+        # 2) Окно ровно в пикселях фигуры: figsize * dpi, без toolbar и
+        #    полей — тогда <Configure> вернёт те же дюймы.
+        win.resizable(False, False)
+        canvas.get_tk_widget().pack(fill='both', expand=True)
+        ew, eh = int(round(w_px)), int(round(h_px))
+        try:  # центрируем окно на экране
+            win.update_idletasks()
+            x = max(0, (win.winfo_screenwidth() - ew) // 2)
+            y = max(0, (win.winfo_screenheight() - eh) // 3)
+            win.geometry(f"{ew}x{eh}+{x}+{y}")
+        except Exception:
+            win.geometry(f"{ew}x{eh}")
+        canvas.draw_idle()
+        windows.append((fig, win, ew, eh, Wf, Hf, dpi_eff))
+
+    root.title("pycasso: перетащите подписи и закройте окно (Esc)")
+
+    for ann, _k in _state['annotations']:
+        ann.enable_dragging()
+
+    closed = [False]
+    pending_afters = []  # id after-таймеров, отменяемых при закрытии
+
+    def on_close():
+        if closed[0]:
+            return
+        closed[0] = True
+        _save_positions()
+        for ann, _k in _state['annotations']:
+            ann.disable_dragging()
+        # Отменяем свои after-таймеры: если окно закрыли раньше их срабатывания,
+        # «висячий» after-скрипт после destroy() даёт в консоли шум вида
+        # «invalid command name ..._check_geometry».
+        for tid in pending_afters:
+            try:
+                root.after_cancel(tid)
+            except Exception:
+                pass
+        root.quit()
+
+    root.protocol("WM_DELETE_WINDOW", on_close)
+    for _fig, win, *_ in windows[1:]:
+        win.protocol("WM_DELETE_WINDOW", on_close)
+
+    # Выход по Esc: bind_all ловит клавишу на уровне приложения, поэтому
+    # срабатывает, где бы ни был фокус (canvas, toolbar, другое окно).
+    # on_close() защищён флагом closed — повторный Esc/крестик безвредны.
+    def _on_escape(event=None):
+        on_close()
+        return 'break'  # не пропускаем событие дальше по цепочке bindtags
+
+    root.bind_all('<Escape>', _on_escape)
+
+    def _check_geometry():
+        """Страховка: если окно всё-таки было обрезано/сдвинуто системой,
+        возвращаем ему точный размер и фигуре — точные дюймы и dpi."""
+        if closed[0]:
+            return  # окно уже закрывается — трогать виджеты нельзя
+        for fig, win, ew, eh, Wf, Hf, dpi_eff in windows:
+            try:
+                cw, ch = fig.canvas.get_width_height()
+                if abs(cw - ew) > 2 or abs(ch - eh) > 2:
+                    win.geometry(f"{ew}x{eh}")
+                    fig.set_size_inches(Wf, Hf, forward=False)
+                    fig.set_dpi(dpi_eff)
+                    if _DEBUG_GEOM:
+                        print(f"[pycasso][geom] окно было {cw}x{ch}, вернул {ew}x{eh}")
+            except Exception:
+                continue
+            if _DEBUG_GEOM:
+                print(f"[pycasso][geom] figsize="
+                      f"{tuple(round(v, 4) for v in fig.get_size_inches())} "
+                      f"dpi={fig.get_dpi()} canvas={fig.canvas.get_width_height()}")
+
+    pending_afters.append(root.after(500, _check_geometry))
+    if _AUTOCLOSE_MS > 0:
+        pending_afters.append(root.after(int(_AUTOCLOSE_MS), on_close))
+
+    root.mainloop()
+    try:
+        root.destroy()
+    except Exception:
+        pass
+
+    # Возвращаем фигурам canvas ИСХОДНОГО backend (он не переключался):
+    # последующие plt.show()/сохранение картинки работают как обычно.
+    _reattach_figs(figs)
+    # Возвращаем исходные размер и dpi (в т.ч. отменяем вписывание в экран).
+    _restore_fig_geometry(snap)
+    return True
+
+
+def interactive(show_now=False):
+    """
+    Включает интерактивный редактор аннотаций и текстов
+    (всё, что создано через pycasso.annotate и pycasso.text).
+
+    1. На статичном backend'е (Agg, а в Spyder/Jupyter — inline
+       'module://matplotlib_inline.backend_inline') открывается СОБСТВЕННОЕ
+       окно редактора на Tk: оно создаётся ровно в пикселях фигуры
+       (figsize * dpi), без toolbar и без HiDPI-пересчётов, поэтому и в
+       окне редактора размер и dpi фигуры не меняются — относительные
+       размеры всех объектов такие же, как при финальном построении.
+       Если фигура крупнее экрана, dpi временно уменьшается на коэффициент
+       вписывания: окно целиком помещается на экран и показывает ТОЧНЫЕ
+       пропорции финального рендера (а не обрезанную раскладку), исходные
+       dpi и размер возвращаются после закрытия. Backend pyplot при этом
+       не переключается вовсе. subprocess не используется, поэтому в Spyder
+       всё работает без изменения его настроек. После закрытия окна (крестик
+       или клавиша Esc) позиции сохраняются в json, а фигуре возвращается
+       canvas исходного backend'а.
+
+    2. Если Tk недоступен — запасной путь: переключение backend'а на
+       интерактивный в текущем процессе (plt.switch_backend), окно
+       открывает plt.show(); после закрытия позиции сохраняются и фигурам
+       возвращаются исходные размер/dpi/backend.
+
+    3. Если и это не удалось (конфликт Qt-библиотек и т.п.) — перезапуск
+       скрипта в subprocess.
+
+    4. Внутри subprocess-редактора (_PYCASSO_INTERACTIVE=1) или на уже
+       интерактивном backend'е (обычный терминал: TkAgg/QtAgg/wx/gtk) —
+       просто включает drag и фиксирует геометрию окна: dpi вписывается
+       в экран (иначе окно обрежется и раскладка исказится), окно делается
+       неизменяемым (Tk: geometry+resizable, Qt: setFixedSize), а
+       resize-event возвращает фигуре точные дюймы, если оконная система
+       всё же изменила канвас. Окно показывает последующий plt.show()
+       из скрипта (или show_now=True). Выход по Esc работает на ЛЮБОМ
+       GUI-backend'е (Tk: bind на Toplevel, остальные — key_press_event);
+       он равносилен закрытию крестиком, позиции сохраняются. После
+       закрытия окна фигурам возвращаются исходные размер и dpi, чтобы
+       последующие savefig() в этом же запуске шли в исходном размере.
+    """
+    # Уже в редакторе (subprocess) или backend уже интерактивный:
+    if _INTERACTIVE_MODE or not _is_static_backend():
+        figs = []
+        for ann, _k in _state['annotations']:
+            f = getattr(ann, 'figure', None)
+            if f is not None and all(f is not g for g in figs):
+                figs.append(f)
+        snap = _snapshot_figs(figs)
+        _pin_interactive_window_geometry()
+        _enable_drag_and_save()
+        if show_now:
+            try:
+                plt.show(block=True)
+            finally:
+                _restore_fig_geometry(snap)
+        else:
+            _install_show_restore(snap)
+        return
+
+    if not _state['annotations']:
+        print("[pycasso] Нет аннотаций/текста для редактирования")
+        return
+
+    # Основной путь: собственное окно редактора с точными размером и dpi.
+    try:
+        if _run_bare_editor():
+            return
+    except Exception as e:
+        print(f"[pycasso] Собственное окно редактора не сработало "
+              f"({type(e).__name__}: {e}); пробую запасной путь.")
+
+    backend = _pick_interactive_backend()
+    if backend is None:
+        print("[pycasso] Не найден интерактивный backend "
+              "(tkinter / PyQt / PySide / wx). Установите любой из них.")
+        return
+
+    original_backend = matplotlib.get_backend()
+    if original_backend.lower().startswith('module://'):
+        how = f"inline-бэкенд Spyder/Jupyter ({original_backend})"
+    else:
+        how = f"статичный backend ({original_backend})"
+    print(f"[pycasso] Обнаружен {how}; переключаюсь на {backend} в этом же процессе…")
+
+    # Снимаем фигуры с pyplot, чтобы switch_backend их не закрыл (mpl 3.9)
+    # и не бросил их на старом canvas (mpl 3.10), и запоминаем точные
+    # размеры/dpi: реальный GUI-редактор (Qt/Tk) при показе окна сам их меняет.
+    figs = _detach_all_figs()
+    snap = _snapshot_figs(figs)
+    # Окно редактора должно влезть в экран без обрезки (иначе раскладка
+    # исказится): при необходимости временно уменьшаем dpi (см. выше);
+    # исходные значения вернёт _restore_backend(..., snap).
+    _shrink_figs_to_screen(figs)
+    try:
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message=".*backend switching.*")
+            plt.switch_backend(backend)
+    except Exception as e:
+        _restore_fig_geometry(snap)
+        _reattach_figs(figs)  # откат: фигуры остаются на исходном backend
+        print(f"[pycasso] Не удалось переключить backend "
+              f"({type(e).__name__}: {e}); пробую subprocess-режим.")
+        _run_editor_subprocess(backend)
+        return
+    _reattach_figs(figs)
+
+    if not _annotations_figs_registered():
+        print("[pycasso] Не удалось перенести фигуру с аннотациями на "
+              f"{backend}; возвращаю исходный backend и пробую subprocess.")
+        try:
+            _restore_backend(original_backend, snap)
+        except Exception as e:
+            print(f"[pycasso] Не удалось вернуть исходный backend: {e}")
+        _run_editor_subprocess(backend)
+        return
+
+    try:
+        _enable_drag_and_save()
+        _bind_escape_to_windows()  # выход по Esc и в запасном пути
+        plt.show(block=True)  # блокирует, пока не закроют окно редактора
+    finally:
+        try:
+            # окно редактора закрыто: фигура осталась без менеджера —
+            # возвращаем исходный backend, снова регистрируем фигуру в pyplot
+            # и восстанавливаем исходные размер/dpi (GUI их подправлял):
+            _restore_backend(original_backend, snap)
+        except Exception as e:
+            print(f"[pycasso] Не удалось вернуть исходный backend: {e}")

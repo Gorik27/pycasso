@@ -1,0 +1,69 @@
+"""Тест 10: e2e на QtAgg с НАСТОЯЩИМ plt.show(block=True): после входа в
+цикл событий Qt на канвас (у него фокус: StrongFocus + setFocus в
+менеджере) доставляется настоящее QKeyEvent(Escape) — ровно то, что
+происходит при нажатии Esc пользователем в терминале.
+
+Проверяет весь путь: пин dpi под экран -> show -> Esc -> close_event ->
+сохранение json -> выход из show -> возврат исходных dpi/размера.
+"""
+import os, sys, json
+for k in ('_PYCASSO_AUTOCLOSE_MS', '_PYCASSO_DEBUG_GEOM'):
+    os.environ.pop(k, None)
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import matplotlib
+matplotlib.use('QtAgg')
+import matplotlib.pyplot as plt
+import pycasso
+
+if os.path.exists('t10.json'):
+    os.remove('t10.json')
+fig = pycasso.figure('t10', figsize=(10, 5), dpi=500)   # oversize: 5000x2500
+ax = fig.add_subplot(111)
+ax.plot([0, 1], [0, 1])
+pycasso.text(0.2, 0.7, 'Q-подпись')
+
+SAVE = []
+_orig = pycasso._save_positions
+pycasso._save_positions = lambda: (SAVE.append(1), _orig())[1]
+
+pycasso.interactive()          # пин: dpi вписан, окно зафиксировано, Esc подключён
+assert float(fig.get_dpi()) < 499, 'oversize не вписан в экран'
+
+# Нажатие Esc пишется именами того Qt-биндинга, который реально установлен
+# (PyQt5, PyQt6 или PySide6): у Qt6-биндингов имена enum-ов с префиксом
+# (QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier).
+try:
+    from PyQt5.QtCore import QTimer, QEvent, Qt
+    from PyQt5.QtGui import QKeyEvent
+    from PyQt5.QtWidgets import QApplication
+    KEYPRESS, KEY_ESC, NOMOD = QEvent.KeyPress, Qt.Key_Escape, Qt.NoModifier
+except ImportError:
+    try:
+        from PyQt6.QtCore import QTimer, QEvent, Qt
+        from PyQt6.QtGui import QKeyEvent
+        from PyQt6.QtWidgets import QApplication
+    except ImportError:
+        from PySide6.QtCore import QTimer, QEvent, Qt
+        from PySide6.QtGui import QKeyEvent
+        from PySide6.QtWidgets import QApplication
+    KEYPRESS, KEY_ESC, NOMOD = (QEvent.Type.KeyPress, Qt.Key.Key_Escape,
+                                Qt.KeyboardModifier.NoModifier)
+
+
+def press_esc():
+    ev = QKeyEvent(KEYPRESS, KEY_ESC, NOMOD)
+    QApplication.postEvent(fig.canvas, ev)
+
+QTimer.singleShot(600, press_esc)
+
+plt.show(block=True)           # настоящий show из скрипта пользователя
+
+assert SAVE == [1], f'сохранений: {len(SAVE)}'
+from matplotlib import _pylab_helpers
+assert _pylab_helpers.Gcf.get_num_fig_managers() == 0, 'окно не закрылось'
+assert float(fig.get_dpi()) == 500.0, f'dpi не восстановлен: {fig.get_dpi()}'
+assert tuple(round(float(v), 4) for v in fig.get_size_inches()) == (10.0, 5.0)
+data = json.load(open('t10.json', encoding='utf-8'))
+assert 'Q-подпись' in data
+assert not getattr(plt.show, '_pycasso_restores', False), 'plt.show не развернут'
+print('TEST10 OK: QtAgg e2e — plt.show(), настоящий Esc, dpi восстановлен')

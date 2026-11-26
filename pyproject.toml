@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pycasso-pyplot"
+version = "0.1.0"
+description = "Интерактивное перетаскивание аннотаций и текста в pyplot с сохранением позиций в JSON"
+requires-python = ">=3.8"
+dependencies = ["matplotlib>=3.8"]
+
+[tool.setuptools]
+packages = ["pycasso"]
