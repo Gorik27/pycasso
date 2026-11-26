@@ -37,9 +37,9 @@ pycasso.interactive()
 
 assert (tuple(fig.get_size_inches()), fig.get_dpi()) == ORIG, 'геометрия изменилась'
 data = json.load(open('t2.json', encoding='utf-8'))
-newx, newy = data['точка A']
-print('pos after drag:', newx, newy)
-assert (newx, newy) != (0.5, 0.5), 'позиция не изменилась — drag не сработал'
-assert newx > 0.5, 'текст должен был уйти вправо'
-assert newy > 0.5, 'текст должен был уйти вверх'
+newx, newy = data['точка A']['offset']
+print('offset after drag:', newx, newy)
+assert (newx, newy) != (0.0, 0.0), 'смещение нулевое — drag не сработал'
+assert newx > 0, 'текст должен был уйти вправо (положительное смещение)'
+assert newy > 0, 'текст должен был уйти вверх (положительное смещение)'
 print('TEST2 OK: drag в собственном окне работает')

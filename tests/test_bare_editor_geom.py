@@ -58,8 +58,10 @@ fig2, ax2 = plt.subplots(figsize=(10, 7), dpi=123)
 ax2.plot([0, 1, 2], [0, 1, 4])
 ann2 = pycasso.annotate('растворение Ag', xy=(1, 4), xytext=(0.9, 0.9))
 pycasso.text(0.2, 0.5, 'подпись text')
-assert tuple(ann2.get_position()) == tuple(data['растворение Ag']), \
-    f"позиция из json не применилась: {ann2.get_position()}"
+# json хранит СМЕЩЕНИЯ от координат вызова; drag'а не было -> смещение
+# нулевое, позиция = координаты из вызова ((0.9, 0.9), не (0.5, 3)).
+assert tuple(ann2.get_position()) == (0.9, 0.9), \
+    f"позиция (база+смещение) не применилась: {ann2.get_position()}"
 pycasso.interactive()
 assert tuple(fig2.get_size_inches()) == ORIG_SIZE
 assert fig2.get_dpi() == ORIG_DPI

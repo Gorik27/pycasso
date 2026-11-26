@@ -124,8 +124,8 @@ plt.close('all')
 plt.figure()
 pycasso.init('plot1')
 ann2 = pycasso.annotate('Точка A', xy=(2, 4))
-check(tuple(ann2.get_position()) == tuple(data['Точка A']),
-      f'при повторном запуске позиция взята из json: {ann2.get_position()}')
+check(data['Точка A'] == {'offset': [0.0, 0.0]},
+      f'в json записано нулевое смещение (dragа не было): {data["Точка A"]}')
 
 # ---------- Тест 3: то же из РЕАЛЬНОГО inline-бэкенда (сценарий Spyder) ----------
 plt.close('all')

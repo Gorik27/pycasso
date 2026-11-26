@@ -80,17 +80,15 @@ data = json.load(open('t7.json', encoding='utf-8'))
 assert set(data) == {'текст на ax1', 'текст на ax2',
                      'аннотация на ax3', 'аннотация по gca'}, sorted(data)
 
-x1, y1 = data['текст на ax1']
-assert x1 > 0.5 and y1 > 0.5, f't1 не сдвинулся вправо-вверх: {x1}, {y1}'
-assert 0 <= x1 <= ax1.get_xlim()[1], 'позиция t1 вне data-координат ax1'
+x1, y1 = data['текст на ax1']['offset']
+assert x1 > 0 and y1 > 0, f't1 не сдвинулся вправо-вверх (смещение): {x1}, {y1}'
 
-x3, y3 = data['аннотация на ax3']
-assert x3 < 0.35 and y3 > 0.35, f'a3 не сдвинулся влево-вверх: {x3}, {y3}'
-assert 0 <= x3 <= 1 and 0 <= y3 <= 1, 'позиция a3 вне data-координат ax3'
+x3, y3 = data['аннотация на ax3']['offset']
+assert x3 < 0 and y3 > 0, f'a3 не сдвинулся влево-вверх (смещение): {x3}, {y3}'
 
-assert data['текст на ax2'] == [0.25, 0.75], data['текст на ax2']
+assert data['текст на ax2'] == {'offset': [0.0, 0.0]}, data['текст на ax2']
 a4p = data['аннотация по gca']
-assert abs(a4p[0] - 0.555) < 1e-6 and abs(a4p[1] - 0.555) < 1e-6, a4p  # xy + 5% пролёта
+assert a4p == {'offset': [0.0, 0.0]}, a4p  # нет drag -> смещение нулевое
 print('json:', json.dumps(data, ensure_ascii=False))
 
 # --- pycasso.figure(num=...) и вызов без num ---

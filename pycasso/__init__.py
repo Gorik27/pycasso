@@ -329,12 +329,15 @@ def annotate(text, xy, xytext=None, ax=None, **kwargs):
 
     Стрелка (arrowprops): в редакторе можно перетаскивать не только текст,
     но и кончик стрелки — хвататься курсором рядом с остриём (~12 px).
-    Позиция текста хранится в json как [x, y] (в системе textcoords, как и
-    раньше). Если кончик перетащили (или он уже был в json), аннотация
-    сохраняется словарём {"text": [x, y], "tip": [x, y]}: tip — точка xy
-    в её системе координат (xycoords). Повторный запуск ставит кончик в
-    сохранённую точку; нетронутый кончик остаётся динамическим (берётся из
-    аргумента xy вызова), как и раньше.
+    В json хранится НЕ абсолютная позиция, а СМЕЩЕНИЕ относительно
+    координат, переданных в этот вызов: {"offset": [dx, dy]} для текста
+    и {"offset": [dx, dy], "tip_offset": [dx, dy]} для перетащенного
+    кончика (смещение в системах textcoords и xycoords соответственно).
+    Благодаря этому при изменении масштаба данных (xlim/ylim, самих
+    данных) достаточно поправить координаты в вызове — сохранённые
+    смещения остаются осмысленными, и подпись «едет» вместе с базовой
+    точкой. Старые форматы json (абсолютные [x, y] и
+    {"text": [...], "tip": [...]}) по-прежнему читаются.
 
     Закреплённый кончик рисуется всегда, даже если вышел за пределы осей
     (annotation_clip=False, если он не задан явно): иначе аннотация молча
@@ -345,23 +348,48 @@ def annotate(text, xy, xytext=None, ax=None, **kwargs):
     key = _make_key(text)
 
     pin_tip = False
-    saved = _state['saved'].get(key)
-    if saved is not None:
-        if isinstance(saved, dict):
-            if 'tip' in saved:
-                xy = tuple(saved['tip'])
-                pin_tip = True
-            if 'text' in saved:
-                xytext = tuple(saved['text'])
-        else:
-            xytext = tuple(saved)
     if xytext is None:
         xlim, ylim = ax.get_xlim(), ax.get_ylim()
         dx = 0.05 * (xlim[1] - xlim[0])
         dy = 0.05 * (ylim[1] - ylim[0])
         xytext = (xy[0] + dx, xy[1] + dy)
 
+    # База — координаты этого вызова (для xytext без аргумента — вычисленный
+    # дефолт). В json хранится смещение относительно базы, поэтому при
+    # изменении масштаба данных смещение остаётся осмысленным.
+    base_text = (float(xytext[0]), float(xytext[1]))
+    base_tip = (float(xy[0]), float(xy[1]))
+
+    text_offset = None
+    tip_offset = None
+    saved = _state['saved'].get(key)
+    if saved is not None:
+        if isinstance(saved, dict) and ('offset' in saved or 'tip_offset' in saved):
+            # Новый формат — смещения.
+            if saved.get('offset') is not None:
+                text_offset = tuple(saved['offset'])
+            if saved.get('tip_offset') is not None:
+                tip_offset = tuple(saved['tip_offset'])
+        elif isinstance(saved, dict):
+            # Старый формат — абсолютные позиции: переводим в смещение.
+            if 'text' in saved:
+                t = saved['text']
+                text_offset = (t[0] - base_text[0], t[1] - base_text[1])
+            if 'tip' in saved:
+                p = saved['tip']
+                tip_offset = (p[0] - base_tip[0], p[1] - base_tip[1])
+        else:
+            text_offset = (saved[0] - base_text[0], saved[1] - base_text[1])
+
+    if text_offset is not None:
+        xytext = (base_text[0] + text_offset[0], base_text[1] + text_offset[1])
+    if tip_offset is not None:
+        xy = (base_tip[0] + tip_offset[0], base_tip[1] + tip_offset[1])
+        pin_tip = True
+
     ann = InteractiveAnnotation(text, xy, xytext=xytext, **kwargs)
+    ann._pycasso_base_text = base_text
+    ann._pycasso_base_tip = base_tip
     if pin_tip:
         ann._pycasso_tip_pinned = True
         if kwargs.get('annotation_clip') is None:
@@ -378,41 +406,72 @@ def text(x, y, s, fontdict=None, ax=None, **kwargs):
     как у plt.text, — текущие оси).
 
     Ключ в json — сам текст s (как у annotate); при дублях добавляется
-    суффикс '#N'. Позиция хранится в тех координатах, что заданы при
-    вызове: по умолчанию — данные, можно передать и transform (например
-    ax.transAxes) — перетаскивание и сохранение это учитывают.
+    суффикс '#N'. В json хранится СМЕЩЕНИЕ относительно координат (x, y)
+    этого вызова: {"offset": [dx, dy]} в тех координатах, что заданы при
+    вызове (по умолчанию — данные, можно передать и transform, например
+    ax.transAxes). При изменении масштаба данных достаточно поправить
+    (x, y) в вызове — подпись останется на сохранённом смещении от неё.
+    Старый формат (абсолютные [x, y]) по-прежнему читается.
     """
     if ax is None:
         ax = plt.gca()
     s = '' if s is None else str(s)
     key = _make_key(s)
 
-    if key in _state['saved']:
-        x, y = _state['saved'][key]
+    base = (float(x), float(y))
+    saved = _state['saved'].get(key)
+    if saved is not None:
+        if isinstance(saved, dict) and saved.get('offset') is not None:
+            off = saved['offset']
+            x, y = base[0] + off[0], base[1] + off[1]
+        elif isinstance(saved, dict) and 'text' in saved:
+            x, y = tuple(saved['text'])
+        elif not isinstance(saved, dict):
+            x, y = saved
 
     if fontdict:
         kwargs = {**fontdict, **kwargs}
 
     t = InteractiveText(x, y, s, **kwargs)
+    t._pycasso_base_text = base
     ax.add_artist(t)
     _state['annotations'].append((t, key))
     return t
 
 
 def _save_positions():
+    """Сохраняет позиции как СМЕЩЕНИЯ от координат вызова конструктора.
+
+    База (координаты из text()/annotate()) запоминается на артисте при
+    создании (_pycasso_base_text / _pycasso_base_tip), поэтому в json
+    попадает разность «выбранное в редакторе − заданное в коде». Такой
+    json переживает изменение масштаба данных: достаточно поправить
+    координаты в коде, смещения останутся корректными.
+    """
     data = {}
     for ann, key in _state['annotations']:
-        pos = list(ann.get_position())
+        pos = ann.get_position()
+        base = getattr(ann, '_pycasso_base_text', None)
+        if base is not None:
+            entry = {'offset': [float(pos[0] - base[0]),
+                                float(pos[1] - base[1])]}
+        else:
+            # Артист создан без базы (напрямую добавлен в список) —
+            # смещение нулевое, позиция берётся из кода.
+            entry = {'offset': [0.0, 0.0]}
         if (getattr(ann, 'arrow_patch', None) is not None
                 and getattr(ann, '_pycasso_tip_pinned', False)):
-            # У стрелки закреплён кончик — сохраняем и его (в координатах xy).
+            # У стрелки закреплён кончик — сохраняем и его смещение.
             try:
-                data[key] = {'text': pos,
-                             'tip': [float(ann.xy[0]), float(ann.xy[1])]}
+                base_tip = getattr(ann, '_pycasso_base_tip', None)
+                if base_tip is not None:
+                    entry['tip_offset'] = [float(ann.xy[0] - base_tip[0]),
+                                           float(ann.xy[1] - base_tip[1])]
+                else:
+                    entry['tip_offset'] = [0.0, 0.0]
             except Exception:
-                data[key] = pos  # экзотические единицы — кончик не сохраняем
-        else:
-            data[key] = pos
+                pass  # экзотические единицы — кончик не сохраняем
+        data[key] = entry
     with open(_state['json_path'], 'w', encoding='utf-8') as f:
         json.dump(data, f, indent=2, ensure_ascii=False)
     _state['saved'] = data
@@ -452,7 +511,25 @@ def _reload_and_apply_positions():
         entry = _state['saved'].get(key)
         if entry is None:
             continue
-        if isinstance(entry, dict):
+        if isinstance(entry, dict) and ('offset' in entry or 'tip_offset' in entry):
+            # Новый формат — смещения от координат вызова.
+            base_text = getattr(ann, '_pycasso_base_text', None)
+            if entry.get('offset') is not None and base_text is not None:
+                ann.set_position((base_text[0] + entry['offset'][0],
+                                  base_text[1] + entry['offset'][1]))
+            tip_off = entry.get('tip_offset')
+            if (tip_off is not None
+                    and getattr(ann, 'arrow_patch', None) is not None):
+                try:
+                    base_tip = getattr(ann, '_pycasso_base_tip', None)
+                    if base_tip is not None:
+                        ann.xy = (base_tip[0] + tip_off[0],
+                                  base_tip[1] + tip_off[1])
+                        ann._pycasso_tip_pinned = True
+                except Exception:
+                    pass
+        elif isinstance(entry, dict):
+            # Старый формат — абсолютные позиции.
             if 'text' in entry:
                 ann.set_position(tuple(entry['text']))
             if ('tip' in entry

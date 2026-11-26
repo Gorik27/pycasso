@@ -34,7 +34,7 @@ assert (tuple(fig.get_size_inches()), fig.get_dpi()) == ORIG, \
     f'геометрия изменилась: {(tuple(fig.get_size_inches()), fig.get_dpi())}'
 data = json.load(open('t7b2.json', encoding='utf-8'))
 assert set(data) == {'текст', 'аннотация'}, sorted(data)
-assert data['текст'] == [0.5, 0.5], data['текст']
+assert data['текст'] == {'offset': [0.0, 0.0]}, data['текст']
 print('json:', json.dumps(data, ensure_ascii=False))
 plt.close(fig)
 print('TEST7b OK: сценарий с dpi=500 (вписывание в экран) работает')

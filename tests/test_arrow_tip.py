@@ -2,10 +2,13 @@
 
 - нажатие рядом с кончиком двигает ann.xy (кончик), текст не меняется;
 - нажатие на текст двигает текст, кончик не меняется;
-- _save_positions пишет {'text': [...], 'tip': [...]} для аннотаций со
-  стрелкой и [x, y] для текста и аннотаций без стрелки;
-- новая сессия восстанавливает из json и позицию текста, и кончик;
-- старый json-формат ([x, y]) остаётся совместимым (кончик не трогаем).
+- _save_positions пишет СМЕЩЕНИЯ от координат вызова:
+  {'offset': [dx, dy], 'tip_offset': [dx, dy]} для аннотаций со стрелкой
+  и {'offset': [dx, dy]} для текста и аннотаций без стрелки;
+- новая сессия восстанавливает позицию как «база из вызова + смещение»,
+  поэтому смена координат в вызове (масштаб данных) сохраняет правку;
+- старые json-форматы ([x, y] и {'text': …, 'tip': …}) остаются
+  совместимыми.
 """
 import os, sys, json
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -90,30 +93,40 @@ assert new_text != (2.0, 2.0), 'текст должен был сдвинуть�
 assert tuple(float(v) for v in a.xy) == got, 'кончик не должен был сдвинуться'
 print('текст после drag:', new_text)
 
-# --- 3) сохранение и формат json ---
+# --- 3) сохранение и формат json (смещения от координат вызова) ---
 send(canvas, 'close_event')  # -> on_close -> _save_positions
 raw = json.load(open('t11.json', encoding='utf-8'))
-assert set(raw['точка A']) == {'text', 'tip'}, raw['точка A']
-assert isinstance(raw['без стрелки'], list) and isinstance(raw['просто текст'], list), raw
-assert all(abs(u - v) < 1e-9 for u, v in zip(raw['точка A']['tip'], got)), raw['точка A']
-assert all(abs(u - v) < 1e-9 for u, v in zip(raw['точка A']['text'], new_text)), raw['точка A']
+assert set(raw['точка A']) == {'offset', 'tip_offset'}, raw['точка A']
+assert set(raw['без стрелки']) == {'offset'}, raw['без стрелки']
+assert set(raw['просто текст']) == {'offset'}, raw['просто текст']
+exp_text_off = tuple(nt - b for nt, b in zip(new_text, (2.0, 2.0)))
+exp_tip_off = tuple(gt - b for gt, b in zip(got, (1.0, 1.0)))
+assert all(abs(u - v) < 1e-9 for u, v in zip(raw['точка A']['tip_offset'], exp_tip_off)), raw['точка A']
+assert all(abs(u - v) < 1e-9 for u, v in zip(raw['точка A']['offset'], exp_text_off)), raw['точка A']
+assert all(abs(u - v) < 1e-9 for u, v in zip(raw['без стрелки']['offset'],
+                                             (0.0, 0.0))), raw['без стрелки']
 print('json:', json.dumps(raw, ensure_ascii=False))
 
-# --- 4) новая сессия: восстановление и текста, и кончика ---
+# --- 4) новая сессия: база из вызова + смещение из json ---
+# Координаты вызова ДРУГИЕ (имитация смены масштаба данных: xy=(99,99)
+# вместо (1,1), xytext=(88,88) вместо (2,2)) — правка сохраняется как
+# смещение, а не как забытая абсолютная точка.
 pycasso.init('t11')          # тот же json, сброс списка аннотаций
 fig2 = plt.figure('t11b', figsize=(6, 4), dpi=100)
 ax2 = plt.subplot(111)
-ax2.set_xlim(0, 4)
-ax2.set_ylim(0, 16)
+ax2.set_xlim(0, 400)
+ax2.set_ylim(0, 400)
 a2 = pycasso.annotate('точка A', xy=(99, 99), xytext=(88, 88),
                       arrowprops=dict(arrowstyle='->'))
-b2 = pycasso.annotate('без стрелки', xy=(3, 9), xytext=(0, 0))
-assert a2.get_position() == tuple(raw['точка A']['text']), \
-    f'текст не восстановлен: {a2.get_position()}'
-assert all(abs(u - v) < 1e-9 for u, v in zip(a2.xy, raw['точка A']['tip'])), \
-    f'кончик не восстановлен: {a2.xy}'
+b2 = pycasso.annotate('без стрелки', xy=(3, 9), xytext=(2.5, 10))
+exp_a2_text = tuple(b + o for b, o in zip((88.0, 88.0), exp_text_off))
+exp_a2_tip = tuple(b + o for b, o in zip((99.0, 99.0), exp_tip_off))
+assert a2.get_position() == exp_a2_text, \
+    f'текст не восстановлен как база+смещение: {a2.get_position()} != {exp_a2_text}'
+assert all(abs(u - v) < 1e-9 for u, v in zip(a2.xy, exp_a2_tip)), \
+    f'кончик не восстановлен как база+смещение: {a2.xy} != {exp_a2_tip}'
 assert b2.get_position() == (2.5, 10.0), \
-    f'позиция без стрелки не восстановлена: {b2.get_position()}'
+    f'нулевое смещение не должно сдвигать: {b2.get_position()}'
 assert all(abs(u - v) < 1e-9 for u, v in zip(b2.xy, (3, 9))), \
     f'кончик без стрелки не должен меняться: {b2.xy}'
 
@@ -121,12 +134,12 @@ assert all(abs(u - v) < 1e-9 for u, v in zip(b2.xy, (3, 9))), \
 a2.xy = (0, 0)
 a2.set_position((0, 0))
 pycasso._reload_and_apply_positions()
-assert all(abs(u - v) < 1e-9 for u, v in zip(a2.xy, raw['точка A']['tip'])), \
+assert all(abs(u - v) < 1e-9 for u, v in zip(a2.xy, exp_a2_tip)), \
     f'_reload_and_apply_positions не вернул кончик: {a2.xy}'
-assert a2.get_position() == tuple(raw['точка A']['text'])
+assert a2.get_position() == exp_a2_text
 plt.close(fig2)
 
-# --- 5) старый формат json: список [x, y] — кончик не трогаем ---
+# --- 5) старый формат json: список [x, y] — текст берётся как есть ---
 with open('t11old.json', 'w', encoding='utf-8') as f:
     json.dump({'старая': [1.5, 2.5]}, f, ensure_ascii=False)
 pycasso.init('t11old')
@@ -139,5 +152,21 @@ assert all(abs(u - v) < 1e-9 for u, v in zip(a3.xy, (1, 1))), \
     f'старый формат: кончик не должен меняться: {a3.xy}'
 plt.close(fig3)
 
+# --- 6) старый формат json: {'text': …, 'tip': …} (абсолютные) ---
+with open('t11old2.json', 'w', encoding='utf-8') as f:
+    json.dump({'старая2': {'text': [3.0, 3.0], 'tip': [1.0, 2.0]}}, f,
+              ensure_ascii=False)
+pycasso.init('t11old2')
+fig4 = plt.figure('t11d', figsize=(6, 4), dpi=100)
+ax4 = plt.subplot(111)
+a4 = pycasso.annotate('старая2', xy=(0, 0), xytext=(0, 0),
+                      arrowprops=dict(arrowstyle='->'))
+assert a4.get_position() == (3.0, 3.0), \
+    f'старый dict-формат: текст не восстановлен: {a4.get_position()}'
+assert all(abs(u - v) < 1e-9 for u, v in zip(a4.xy, (1.0, 2.0))), \
+    f'старый dict-формат: кончик не восстановлен: {a4.xy}'
+plt.close(fig4)
+
 os.remove('t11old.json')
-print('TEST11 OK: перетаскивание и сохранение кончика стрелки работают')
+os.remove('t11old2.json')
+print('TEST11 OK: перетаскивание, смещения в json и совместимость работают')
