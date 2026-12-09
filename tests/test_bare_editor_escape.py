@@ -94,7 +94,7 @@ for rnd, key, target, name, should_save in ROUNDS:
     if should_save:
         assert SAVE_CALLS == [1], f'раунд {rnd}: сохранений {len(SAVE_CALLS)}, ожидался 1'
         assert os.path.exists(f'{name}.json'), f'раунд {rnd}: json не записан'
-        data = json.load(open(f'{name}.json', encoding='utf-8'))
+        data = json.load(open(f'{name}.json', encoding='utf-8'))['texts']
         assert 'точка A' in data, f'раунд {rnd}: нет ключа в json'
         # drag был — смещение не нулевое
         off = data['точка A']['offset']

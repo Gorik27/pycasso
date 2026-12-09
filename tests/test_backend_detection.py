@@ -114,7 +114,7 @@ pycasso._enable_drag_and_save = make_spy(fig)
 pycasso.interactive()
 
 check(os.path.exists('plot1.json'), 'json сохранён после закрытия редактора (Agg)')
-data = json.load(open('plot1.json', encoding='utf-8'))
+data = json.load(open('plot1.json', encoding='utf-8'))['texts']
 check(set(data) == {'Точка A', 'Точка B'}, f'ключи в json корректны: {sorted(data)}')
 check(matplotlib.get_backend() == 'Agg', f'backend возвращён к исходному ({matplotlib.get_backend()})')
 check(_pylab_helpers.Gcf.get_fig_manager(fig.number) is not None,

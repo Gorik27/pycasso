@@ -97,7 +97,7 @@ print('текст после drag:', new_text)
 # Тикет 04: закрытие без метки = отмена; имитируем Enter (сохранение).
 fig._pycasso_close_save = True
 send(canvas, 'close_event')  # -> on_close -> _save_positions
-raw = json.load(open('t11.json', encoding='utf-8'))
+raw = json.load(open('t11.json', encoding='utf-8'))['texts']
 assert set(raw['точка A']) == {'offset', 'tip_offset'}, raw['точка A']
 assert set(raw['без стрелки']) == {'offset'}, raw['без стрелки']
 assert set(raw['просто текст']) == {'offset'}, raw['просто текст']

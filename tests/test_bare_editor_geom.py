@@ -40,7 +40,7 @@ assert after_size == ORIG_SIZE, f'figsize изменился: {after_size}'
 assert after_dpi == ORIG_DPI, f'dpi изменился: {after_dpi}'
 assert matplotlib.get_backend().lower() == 'agg', matplotlib.get_backend()
 
-data = json.load(open('t1.json', encoding='utf-8'))
+data = json.load(open('t1.json', encoding='utf-8'))['texts']
 print('positions:', data)
 assert 'растворение Ag' in data and 'подпись text' in data
 

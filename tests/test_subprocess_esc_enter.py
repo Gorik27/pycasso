@@ -102,7 +102,7 @@ print('ok 2: родитель после Esc не применил никаки�
 # --- 2) Enter в ребёнке: json записан, родитель применяет ------------------
 run_child('enter')
 assert os.path.exists(json_path), 'Enter в subprocess не записал json'
-data = json.load(open(json_path, encoding='utf-8'))
+data = json.load(open(json_path, encoding='utf-8'))['texts']
 assert 'точка P' in data, f'ключи: {sorted(data)}'
 print('ok 3: Enter в дочернем редакторе — json =', data['точка P'])
 

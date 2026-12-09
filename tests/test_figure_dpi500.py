@@ -32,7 +32,7 @@ pycasso.interactive()
 
 assert (tuple(fig.get_size_inches()), fig.get_dpi()) == ORIG, \
     f'геометрия изменилась: {(tuple(fig.get_size_inches()), fig.get_dpi())}'
-data = json.load(open('t7b2.json', encoding='utf-8'))
+data = json.load(open('t7b2.json', encoding='utf-8'))['texts']
 assert set(data) == {'текст', 'аннотация'}, sorted(data)
 assert data['текст'] == {'offset': [0.0, 0.0]}, data['текст']
 print('json:', json.dumps(data, ensure_ascii=False))

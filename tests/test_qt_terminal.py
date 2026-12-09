@@ -86,7 +86,7 @@ pycasso.interactive()
 ke = KeyEvent('key_press_event', fig.canvas, 'enter', 10, 10)
 fig.canvas.callbacks.process('key_press_event', ke)
 assert SAVE_CALLS == [1], f'сохранений {len(SAVE_CALLS)}, ожидался 1'
-data = json.load(open('t8.json', encoding='utf-8'))
+data = json.load(open('t8.json', encoding='utf-8'))['texts']
 assert 'точка Q' in data, 'нет ключа в json'
 print('ok: Enter сохранил json =', data['точка Q'])
 

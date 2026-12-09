@@ -97,7 +97,7 @@ assert a.get_position() == p0, \
 assert hist.undo() is False and hist.redo() is False, \
     'история пережила закрытие окна'
 assert os.path.exists('t19.json'), 'json не записан при закрытии по Enter'
-data = json.load(open('t19.json', encoding='utf-8'))
+data = json.load(open('t19.json', encoding='utf-8'))['texts']
 assert 'текст A' in data
 
 os.remove('t19.json')

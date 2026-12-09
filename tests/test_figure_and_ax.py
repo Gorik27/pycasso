@@ -76,7 +76,7 @@ pycasso.interactive()  # одно окно на фигуру (обе панел�
 
 # --- проверки после закрытия редактора ---
 assert (tuple(fig.get_size_inches()), fig.get_dpi()) == ORIG, 'геометрия изменилась'
-data = json.load(open('t7.json', encoding='utf-8'))
+data = json.load(open('t7.json', encoding='utf-8'))['texts']
 assert set(data) == {'текст на ax1', 'текст на ax2',
                      'аннотация на ax3', 'аннотация по gca'}, sorted(data)
 

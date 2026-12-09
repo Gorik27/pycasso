@@ -219,7 +219,7 @@ assert len(hist.undo_stack) == 0, 'клик без движения попал �
 # Тикет 04: закрытие без метки = отмена; имитируем Enter (сохранение).
 fig._pycasso_close_save = True
 send(canvas, 'close_event')
-raw = json.load(open('t17.json', encoding='utf-8'))
+raw = json.load(open('t17.json', encoding='utf-8'))['texts']
 # undo группового перемещения учтён: смещение в json равно фактическому
 # положению артиста (после undo группы A стоит на позиции до drag'а)
 pa_final = a.get_position()

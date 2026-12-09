@@ -239,7 +239,7 @@ assert not leftover, f'рамки остались в фигуре после з
 
 # json: позиции после правок сохранены (смещения от координат вызова);
 # оба объекта тянули за угол — у обоих появился и 'scale' (тикет 02)
-raw = json.load(open('t15.json', encoding='utf-8'))
+raw = json.load(open('t15.json', encoding='utf-8'))['texts']
 assert set(raw['текст A']) == {'offset', 'scale'} and \
     set(raw['текст B']) == {'offset', 'scale'}, raw
 

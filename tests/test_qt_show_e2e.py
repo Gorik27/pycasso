@@ -87,7 +87,7 @@ assert SAVE == [1], f'сохранений: {len(SAVE)}'
 assert _pylab_helpers.Gcf.get_num_fig_managers() == 0, 'окно не закрылось'
 assert float(fig.get_dpi()) == 500.0, f'dpi не восстановлен: {fig.get_dpi()}'
 assert tuple(round(float(v), 4) for v in fig.get_size_inches()) == (10.0, 5.0)
-data = json.load(open('t10.json', encoding='utf-8'))
+data = json.load(open('t10.json', encoding='utf-8'))['texts']
 assert 'Q-подпись' in data
 assert not getattr(plt.show, '_pycasso_restores', False), 'plt.show не развернут'
 print('ok 2: Return — json записан, dpi/размер восстановлены')

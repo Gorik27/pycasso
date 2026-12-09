@@ -36,7 +36,7 @@ ORIG = (tuple(fig.get_size_inches()), fig.get_dpi())
 pycasso.interactive()
 
 assert (tuple(fig.get_size_inches()), fig.get_dpi()) == ORIG, 'геометрия изменилась'
-data = json.load(open('t2.json', encoding='utf-8'))
+data = json.load(open('t2.json', encoding='utf-8'))['texts']
 newx, newy = data['точка A']['offset']
 print('offset after drag:', newx, newy)
 assert (newx, newy) != (0.0, 0.0), 'смещение нулевое — drag не сработал'

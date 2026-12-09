@@ -98,7 +98,7 @@ assert abs(a.get_fontsize() / 10.0 - 2.0) < 0.15, \
 fig1._pycasso_close_save = True
 send(canvas1, 'close_event')  # сохранение
 
-raw = json.load(open('t16.json', encoding='utf-8'))
+raw = json.load(open('t16.json', encoding='utf-8'))['texts']
 assert 'scale' in raw['текст A'], f"нет 'scale' у растянутого: {raw['текст A']}"
 assert abs(raw['текст A']['scale'] - 2.0) < 0.15, \
     f"коэффициент не тот: {raw['текст A']['scale']}"
@@ -145,7 +145,7 @@ canvas2.draw()
 scale_object(fig2, a2, 1.5)   # дожали ×1.5 поверх восстановленных ×2
 fig2._pycasso_close_save = True  # тикет 04: эквивалент Enter
 send(canvas2, 'close_event')
-raw2 = json.load(open('t16.json', encoding='utf-8'))
+raw2 = json.load(open('t16.json', encoding='utf-8'))['texts']
 assert abs(raw2['текст A']['scale'] - 3.0) < 0.2, \
     f"масштаб не накопился (2.0 * 1.5): {raw2['текст A']['scale']}"
 

@@ -51,7 +51,7 @@ assert cw <= sw and ch <= sh, f'окно {cw}x{ch} больше экрана {sw
 assert tuple(fig.get_size_inches()) == ORIG_SIZE, tuple(fig.get_size_inches())
 assert fig.get_dpi() == ORIG_DPI, fig.get_dpi()
 # 5) позиции сохранены и применяются заново:
-data = json.load(open('t5.json', encoding='utf-8'))
+data = json.load(open('t5.json', encoding='utf-8'))['texts']
 assert 'texy' in data and 'Точка А' in data
 print('positions:', data)
 print('TEST5 OK: крупная фигура показана целиком, пропорции точные, '

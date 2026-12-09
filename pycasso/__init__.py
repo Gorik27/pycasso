@@ -20,6 +20,7 @@ pycasso — интерактивное редактирование подпис
 import os
 import sys
 import json
+import numbers
 import warnings
 import subprocess
 
@@ -70,6 +71,7 @@ _DEBUG_GEOM = _env('_PYCASSO_DEBUG_GEOM', '_PLTA_DEBUG_GEOM') == '1'
 import matplotlib
 import matplotlib.pyplot as plt
 from matplotlib.text import Annotation, Text
+from matplotlib.transforms import Bbox
 
 # ---------------------------------------------------------------------------
 # Backend'ы, которые умеют открывать настоящие интерактивные окна.
@@ -102,7 +104,124 @@ _state = {
     'annotations': [],   # [(annotation, key), ...]
     'saved': {},         # {key: [x, y]} либо {key: {'text': [x, y], 'tip': [x, y]}}
     'counter': {},       # для уникальных ключей при дублях текста
+    # Врезки (pcs.inset_axes) хранятся отдельно от подписей: порядок и
+    # числовые идентификаторы подписей в контроллере не должны меняться.
+    'insets': [],        # [Axes, ...] — все врезки сессии (включая неизменяемые)
+    'saved_insets': {},  # {name: {'offset': [...], 'size_scale': [...]?}}
 }
+
+
+# Версия формата файла сессии: 2 — секции texts/insets и служебный маркер.
+# Файл без маркера читается как старый плоский словарь подписей (§4).
+_SESSION_FORMAT_VERSION = 2
+# Минимум ширины/высоты врезки при восстановлении из json — тот же, что
+# применяется при интерактивном ресайзе (тикет 03), доли родительских осей.
+_INSET_MIN_SIZE = 0.05
+
+
+class _InsetBoundsLocator:
+    """Локатор прямоугольника врезки в долях родительских осей.
+
+    Свой вместо приватного matplotlib.axes._base._TransformedBoundsLocator:
+    не зависит от приватного API (AGENTS.md §6.5, §7.11). Локатор
+    вызывается на каждом draw и возвращает Bbox в координатах фигуры —
+    так же, как это делает Axes.inset_axes при создании.
+    """
+
+    def __init__(self, bounds, transform):
+        self.bounds = [float(v) for v in bounds]
+        self.transform = transform
+
+    def __call__(self, ax, renderer):
+        # Как _TransformedBoundsLocator matplotlib: результат — в долях
+        # фигуры (get_position() у осей), а не в пикселях. transSubfigure
+        # (mpl 3.10) — ближайшая фигура/подфигура; fallback для 3.8/3.9.
+        try:
+            fig = ax.get_figure(root=False)
+        except TypeError:
+            fig = ax.figure
+        fig_trans = getattr(fig, 'transSubfigure', None)
+        if fig_trans is None:
+            fig_trans = fig.transFigure
+        return Bbox.from_bounds(*self.bounds).transformed(
+            self.transform - fig_trans)
+
+
+def _restored_inset_bounds(base, entry):
+    """Прямоугольник врезки с учётом записи из секции ``insets``.
+
+    base — (x0, y0, w, h) из вызова в долях родительских осей; entry —
+    {'offset': [dx, dy], 'size_scale': [sw, sh]?}. offset аддитивен к
+    x0/y0, size_scale — множитель w/h.
+
+    Минимум _INSET_MIN_SIZE применяется только при наличии size_scale:
+    поле пишется лишь после реального изменения размера (тикет 03),
+    поэтому размер, заданный в коде, не «инфлируется» одной записью
+    offset (offset пишется всегда, даже у нетронутой врезки).
+    """
+    off = entry.get('offset')
+    size = entry.get('size_scale')
+    if off is None:
+        off = [0.0, 0.0]
+    if not isinstance(off, (list, tuple)) or len(off) != 2:
+        raise ValueError('offset должен быть парой чисел')
+    x0 = float(base[0]) + float(off[0])
+    y0 = float(base[1]) + float(off[1])
+    w = float(base[2])
+    h = float(base[3])
+    if size is not None:
+        if not isinstance(size, (list, tuple)) or len(size) != 2:
+            raise ValueError('size_scale должен быть парой чисел')
+        w = max(w * float(size[0]), _INSET_MIN_SIZE)
+        h = max(h * float(size[1]), _INSET_MIN_SIZE)
+    return (x0, y0, w, h)
+
+
+def _apply_inset_bounds(axins, bounds):
+    """Применяет прямоугольник (доли родительских осей) к живой врезке.
+
+    set_position() при живом локаторе бесполезен: ближайший draw вернёт
+    позицию из локатора. Поэтому ставим свой локатор на parent.transAxes;
+    он пересчитывает прямоугольник на каждом draw.
+    """
+    bounds = tuple(float(v) for v in bounds)
+    parent = getattr(axins, '_pycasso_parent', None)
+    if parent is None:
+        raise RuntimeError('у врезки нет _pycasso_parent')
+    axins._pycasso_bounds = bounds
+    axins.set_axes_locator(_InsetBoundsLocator(bounds, parent.transAxes))
+
+
+def _read_session_file(path):
+    """Читает файл сессии; возвращает (saved_texts, saved_insets).
+
+    Формат 2 (§4):
+        {"_pycasso_format": 2, "texts": {...}, "insets": {...}}
+    Файл без маркера — старый плоский словарь подписей; врезок в нём нет.
+    """
+    with open(path, 'r', encoding='utf-8') as f:
+        raw = json.load(f)
+    if not isinstance(raw, dict):
+        print(f"[pycasso] {path}: файл сессии не словарь — позиции не "
+              "загружены.")
+        return {}, {}
+    version = raw.get('_pycasso_format')
+    if version is not None:
+        if version != _SESSION_FORMAT_VERSION:
+            # Маркер есть, но версия чужая: читать такое как плоский словарь
+            # подписей нельзя — ключи texts/insets стали бы подписями.
+            print(f"[pycasso] {path}: формат файла сессии {version!r} не "
+                  f"поддерживается (ожидается {_SESSION_FORMAT_VERSION}) — "
+                  "позиции не загружены.")
+            return {}, {}
+        texts = raw.get('texts') or {}
+        insets = raw.get('insets') or {}
+        if not isinstance(texts, dict) or not isinstance(insets, dict):
+            print(f"[pycasso] {path}: секции texts/insets повреждены — "
+                  "позиции не загружены.")
+            return {}, {}
+        return texts, insets
+    return raw, {}
 
 
 # ---------- Классы аннотации и текста ----------
@@ -981,17 +1100,25 @@ class _SelectionController:
 # ---------- Публичный API ----------
 
 def init(name):
-    """Инициализация сессии. Загружает plotX.json, если он есть."""
+    """Инициализация сессии. Загружает plotX.json, если он есть.
+
+    Файл формата 2 читается по секциям: ``texts`` — подписи (как раньше),
+    ``insets`` — прямоугольники врезок. Файл без маркера формата читается
+    как старый плоский словарь подписей; врезок в нём нет.
+    """
     _state['name'] = name
     _state['json_path'] = f"{name}.json"
     _state['annotations'] = []
+    _state['insets'] = []
     _state['saved'] = {}
+    _state['saved_insets'] = {}
     _state['counter'] = {}
 
     if os.path.exists(_state['json_path']):
-        with open(_state['json_path'], 'r', encoding='utf-8') as f:
-            _state['saved'] = json.load(f)
-        print(f"[pycasso] Загружено {len(_state['saved'])} позиций из {_state['json_path']}")
+        _state['saved'], _state['saved_insets'] = _read_session_file(
+            _state['json_path'])
+        print(f"[pycasso] Загружено {len(_state['saved'])} позиций и "
+              f"{len(_state['saved_insets'])} врезок из {_state['json_path']}")
     else:
         print(f"[pycasso] Новая сессия '{name}'")
 
@@ -1022,6 +1149,102 @@ def figure(*args, **kwargs):
     elif kwargs.get('num') is not None:
         init(kwargs['num'])
     return plt.figure(*args, **kwargs)
+
+
+def inset_axes(bounds, ax=None, *, name, **kwargs):
+    """Создаёт врезку (inset axes) с обязательным именем.
+
+    bounds = [x0, y0, w, h] — прямоугольник в долях родительских осей
+    (как у Axes.inset_axes при transform по умолчанию): x0/y0 — левый
+    нижний угол, w/h — ширина и высота. Проверяется до создания осей:
+    нужно 4 числа, w > 0, h > 0.
+
+    name — keyword-only, обязательное имя врезки: ключ в json сессии.
+    Непустая строка, уникальная в пределах сессии (все фигуры): json один
+    на сессию. Отсутствие name — TypeError, не строка — TypeError,
+    пустая строка — ValueError, повторное имя — ValueError. Запись с тем
+    же именем, прочитанная из json, дубликатом не считается — это
+    восстановление.
+
+    ax — родительские оси (по умолчанию текущие). Остальные kwargs
+    (transform, zorder, ...) передаются в Axes.inset_axes.
+
+    Если в json есть запись этого имени, к прямоугольнику из вызова
+    применяются сохранённые ``offset`` (смещение x0/y0) и ``size_scale``
+    (множитель w/h); итоговые w/h ограничиваются снизу 0.05 — тем же
+    минимумом, что при интерактивном ресайзе. Прямоугольник, заданный в
+    коде без сохранённой записи, не ограничивается.
+
+    Возвращает настоящий matplotlib.axes.Axes (без обёрток). На осях
+    выставляются атрибуты, которыми пользуются редактор и сохранение:
+
+        _pycasso_inset = True
+        _pycasso_name — имя (ключ json);
+        _pycasso_parent — родительские оси;
+        _pycasso_base_bounds — прямоугольник из вызова;
+        _pycasso_bounds — текущий прямоугольник в долях родительских осей;
+        _pycasso_editable — False, если задан явный transform, отличный от
+            parent.transAxes: прямоугольник такой врезки задан в чужих
+            координатах, смещения в них не определены, поэтому она не
+            попадает в редактор и в json.
+
+    Врезки регистрируются в ``_state['insets']`` отдельно от подписей:
+    порядок и идентификаторы подписей в контроллере не меняются.
+    """
+    if not isinstance(name, str):
+        raise TypeError(f"[pycasso] name врезки должен быть строкой, "
+                        f"получено {type(name).__name__}")
+    if name == '':
+        raise ValueError("[pycasso] name врезки не может быть пустой строкой")
+
+    if isinstance(bounds, (str, bytes)):
+        raise ValueError("[pycasso] bounds врезки должен быть "
+                         "последовательностью из 4 чисел [x0, y0, w, h]")
+    try:
+        if len(bounds) != 4:
+            raise ValueError
+        raw = tuple(bounds)
+    except (TypeError, ValueError):
+        raise ValueError("[pycasso] bounds врезки должен быть "
+                         "последовательностью из 4 чисел [x0, y0, w, h]") from None
+    if not all(isinstance(v, numbers.Real) for v in raw):
+        # Числовые строки ('0.1') не принимаем: это не числа, и молчаливое
+        # приведение скрывает ошибку в вызове.
+        raise ValueError("[pycasso] bounds врезки должен быть "
+                         "последовательностью из 4 чисел [x0, y0, w, h]")
+    base = tuple(float(v) for v in raw)
+    if not (base[2] > 0 and base[3] > 0):
+        raise ValueError(f"[pycasso] bounds врезки: w и h должны быть > 0, "
+                         f"получено w={base[2]}, h={base[3]}")
+
+    for other in _state['insets']:
+        if getattr(other, '_pycasso_name', None) == name:
+            raise ValueError(f"[pycasso] врезка с именем '{name}' уже "
+                             "создана в этой сессии")
+
+    parent = plt.gca() if ax is None else ax
+    transform = kwargs.get('transform')
+    editable = transform is None or transform is parent.transAxes
+
+    applied = base
+    saved = _state['saved_insets'].get(name) if editable else None
+    if isinstance(saved, dict):
+        try:
+            applied = _restored_inset_bounds(base, saved)
+        except (TypeError, ValueError) as e:
+            print(f"[pycasso] Запись врезки '{name}' в json повреждена "
+                  f"({type(e).__name__}: {e}) — беру прямоугольник из кода.")
+            applied = base
+
+    axins = parent.inset_axes(list(applied), **kwargs)
+    axins._pycasso_inset = True
+    axins._pycasso_name = name
+    axins._pycasso_parent = parent
+    axins._pycasso_base_bounds = base
+    axins._pycasso_bounds = tuple(float(v) for v in applied)
+    axins._pycasso_editable = editable
+    _state['insets'].append(axins)
+    return axins
 
 
 def _make_key(text):
@@ -1199,8 +1422,13 @@ def _save_positions():
     попадает разность «выбранное в редакторе − заданное в коде». Такой
     json переживает изменение масштаба данных: достаточно поправить
     координаты в коде, смещения останутся корректными.
+
+    Файл пишется в формате 2 (§4): маркер ``_pycasso_format`` и секции
+    ``texts`` (подписи, прежний вид) и ``insets`` (живые редактируемые
+    врезки сессии, включая нетронутые). Перезапись цельная: в файле
+    остаются только текущие подписи и врезки.
     """
-    data = {}
+    texts = {}
     for ann, key in _state['annotations']:
         pos = ann.get_position()
         base = getattr(ann, '_pycasso_base_text', None)
@@ -1230,11 +1458,39 @@ def _save_positions():
         sc = getattr(ann, '_pycasso_scale', 1.0)
         if abs(sc - 1.0) > 1e-9:
             entry['scale'] = float(sc)
-        data[key] = entry
+        texts[key] = entry
+
+    insets = {}
+    for axins in _state['insets']:
+        # Врезки с чужим transform (неизменяемые) в файл не идут. Реестр
+        # сессии, как и для подписей, не чистится при закрытии фигуры.
+        if not getattr(axins, '_pycasso_editable', False):
+            continue
+        name = getattr(axins, '_pycasso_name', None)
+        base = getattr(axins, '_pycasso_base_bounds', None)
+        cur = getattr(axins, '_pycasso_bounds', None)
+        if name is None or base is None or cur is None:
+            continue
+        entry = {'offset': [float(cur[0] - base[0]),
+                            float(cur[1] - base[1])]}
+        sw = float(cur[2]) / float(base[2]) if base[2] else 1.0
+        sh = float(cur[3]) / float(base[3]) if base[3] else 1.0
+        # Нетронутый размер поле не засоряет: отсутствие = [1, 1].
+        if abs(sw - 1.0) > 1e-9 or abs(sh - 1.0) > 1e-9:
+            entry['size_scale'] = [sw, sh]
+        insets[name] = entry
+
+    data = {
+        '_pycasso_format': _SESSION_FORMAT_VERSION,
+        'texts': texts,
+        'insets': insets,
+    }
     with open(_state['json_path'], 'w', encoding='utf-8') as f:
         json.dump(data, f, indent=2, ensure_ascii=False)
-    _state['saved'] = data
-    print(f"[pycasso] Сохранено {len(data)} позиций в {_state['json_path']}")
+    _state['saved'] = texts
+    _state['saved_insets'] = insets
+    print(f"[pycasso] Сохранено {len(texts)} позиций и {len(insets)} врезок "
+          f"в {_state['json_path']}")
 
 
 def _selection_controllers(figs):
@@ -1400,8 +1656,8 @@ def _enable_drag_and_save():
 def _reload_and_apply_positions():
     if not os.path.exists(_state['json_path']):
         return
-    with open(_state['json_path'], 'r', encoding='utf-8') as f:
-        _state['saved'] = json.load(f)
+    _state['saved'], _state['saved_insets'] = _read_session_file(
+        _state['json_path'])
     for ann, key in _state['annotations']:
         entry = _state['saved'].get(key)
         if entry is None:
@@ -1449,6 +1705,21 @@ def _reload_and_apply_positions():
                     ann.set_fontsize(base_fs * float(entry['scale']))
                 except Exception:
                     pass
+    # Прямоугольники врезок: после subprocess-редактора (Enter) родитель
+    # применяет сохранённые offset/size_scale к уже созданным осям.
+    for axins in _state['insets']:
+        if not getattr(axins, '_pycasso_editable', False):
+            continue
+        name = getattr(axins, '_pycasso_name', None)
+        base = getattr(axins, '_pycasso_base_bounds', None)
+        entry = _state['saved_insets'].get(name)
+        if entry is None or base is None or not isinstance(entry, dict):
+            continue
+        try:
+            _apply_inset_bounds(axins, _restored_inset_bounds(base, entry))
+        except Exception as e:
+            print(f"[pycasso] Не удалось применить прямоугольник врезки "
+                  f"'{name}' ({type(e).__name__}: {e}).")
     try:
         plt.gcf().canvas.draw_idle()
     except Exception:

@@ -35,7 +35,7 @@ pycasso.interactive()
 assert matplotlib.get_backend().lower() == 'agg', matplotlib.get_backend()
 assert (tuple(fig.get_size_inches()), fig.get_dpi()) == ORIG, \
     ((tuple(fig.get_size_inches()), fig.get_dpi()), ORIG)
-data = json.load(open('t4.json', encoding='utf-8'))
+data = json.load(open('t4.json', encoding='utf-8'))['texts']
 assert 'Ag' in data
 from matplotlib import _pylab_helpers
 assert any(m.canvas.figure is fig

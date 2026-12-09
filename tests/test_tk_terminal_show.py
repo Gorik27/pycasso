@@ -94,7 +94,7 @@ assert float(fig.get_dpi()) == 500.0, f'dpi не восстановлен: {fig.
 assert cur == ORIG[0], f'figsize не восстановлен: {cur} != {ORIG[0]}'
 
 # json записан, обе подписи на месте
-data = json.load(open('t9.json', encoding='utf-8'))
+data = json.load(open('t9.json', encoding='utf-8'))['texts']
 assert 'подпись 1' in data and 'аннотация' in data, f'ключи: {sorted(data)}'
 
 # обёртка снята — plt.show снова настоящий

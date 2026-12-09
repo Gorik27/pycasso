@@ -76,7 +76,7 @@ print('ok B: plt.close (крестик) — отмена без json')
 SAVE_CALLS.clear()
 fig, ann, p0 = round_editor('t6c', '<Return>')
 assert SAVE_CALLS == [1], f'сохранений {len(SAVE_CALLS)}, ожидался 1'
-data = json.load(open('t6c.json', encoding='utf-8'))
+data = json.load(open('t6c.json', encoding='utf-8'))['texts']
 assert 'точка B' in data, 'нет ключа в json'
 print('json =', data['точка B'])
 print('ok C: Enter — сохранение')
