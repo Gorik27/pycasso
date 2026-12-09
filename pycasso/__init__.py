@@ -119,6 +119,41 @@ _SESSION_FORMAT_VERSION = 2
 _INSET_MIN_SIZE = 0.05
 
 
+def _editable_figs():
+    """Фигуры, на которых есть что редактировать.
+
+    Это фигуры с подписями pycasso и/или с редактируемыми врезками
+    (``pcs.inset_axes`` с transform по умолчанию). Фигура только с
+    врезкой — тоже редактор: иначе врезку нельзя было бы сдвинуть.
+    """
+    figs = []
+    for ann, _k in _state['annotations']:
+        f = getattr(ann, 'figure', None)
+        if f is not None and all(f is not g for g in figs):
+            figs.append(f)
+    for axins in _state['insets']:
+        if not getattr(axins, '_pycasso_editable', False):
+            continue
+        f = getattr(axins, 'figure', None)
+        if f is not None and all(f is not g for g in figs):
+            figs.append(f)
+    return figs
+
+
+def _has_editable():
+    """Есть ли в сессии что редактировать — по РЕЕСТРУ, без фигур.
+
+    Guard в ``interactive()`` исторически проверял сам реестр подписей;
+    ``_editable_figs()`` собирает фигуры и может оказаться пустым, если
+    у зарегистрированного артиста нет фигуры (так бывает в тестах с
+    синтетическими артистами). Врезки учитываются только редактируемые.
+    """
+    if _state['annotations']:
+        return True
+    return any(getattr(axins, '_pycasso_editable', False)
+               for axins in _state['insets'])
+
+
 class _InsetBoundsLocator:
     """Локатор прямоугольника врезки в долях родительских осей.
 
@@ -451,8 +486,17 @@ _selection_suppress = [False]
 # ---------------------------------------------------------------------------
 
 def _hist_state(art):
-    """Снимок состояния артиста для истории: (позиция текста, xy кончика
-    или None, кончик закреплён, коэффициент размера)."""
+    """Снимок состояния объекта для истории.
+
+    Для подписи/аннотации — позиция текста, xy кончика (или None),
+    закреплён ли кончик и коэффициент размера. Для врезки — её
+    прямоугольник в долях родительских осей (тип объекта различается по
+    атрибуту ``_pycasso_inset``).
+    """
+    if getattr(art, '_pycasso_inset', False):
+        b = getattr(art, '_pycasso_bounds', None)
+        return {'kind': 'inset',
+                'bounds': tuple(float(v) for v in b) if b is not None else None}
     pos = tuple(float(v) for v in art.get_position())
     tip, pinned = None, False
     if getattr(art, 'arrow_patch', None) is not None:
@@ -462,26 +506,46 @@ def _hist_state(art):
         except Exception:
             tip = None
     scale = float(getattr(art, '_pycasso_scale', 1.0))
-    return (pos, tip, pinned, scale)
+    return {'kind': 'text', 'pos': pos, 'tip': tip, 'tip_pinned': pinned,
+            'scale': scale}
 
 
 def _hist_equal(a, b):
     """Сравнение двух _hist_state с точностью до машинного эпсилона."""
-    for u, v in zip(a[0], b[0]):
+    if a.get('kind') != b.get('kind'):
+        return False
+    if a.get('kind') == 'inset':
+        ba, bb = a.get('bounds'), b.get('bounds')
+        if (ba is None) != (bb is None):
+            return False
+        if ba is None:
+            return True
+        return all(abs(u - v) <= 1e-12 for u, v in zip(ba, bb))
+    for u, v in zip(a['pos'], b['pos']):
         if abs(u - v) > 1e-12:
             return False
-    if a[2] != b[2] or abs(a[3] - b[3]) > 1e-12:
+    if a['tip_pinned'] != b['tip_pinned'] or abs(a['scale'] - b['scale']) > 1e-12:
         return False
-    if (a[1] is None) != (b[1] is None):
+    if (a['tip'] is None) != (b['tip'] is None):
         return False
-    if a[1] is None:
+    if a['tip'] is None:
         return True
-    return all(abs(u - v) <= 1e-12 for u, v in zip(a[1], b[1]))
+    return all(abs(u - v) <= 1e-12 for u, v in zip(a['tip'], b['tip']))
 
 
 def _hist_apply(art, st):
-    """Вернуть артисту состояние st из истории (undo/redo)."""
-    pos, tip, pinned, scale = st
+    """Вернуть объекту состояние st из истории (undo/redo)."""
+    if st.get('kind') == 'inset':
+        if st.get('bounds') is not None:
+            try:
+                _apply_inset_bounds(art, st['bounds'])
+            except Exception as exc:
+                # undo/redo — мягкая деградация: состояние объекта не
+                # вернулось, но редактор продолжает работать.
+                print(f"[pycasso] Не удалось восстановить врезку "
+                      f"(undo/redo): {exc}")
+        return
+    pos, tip, pinned, scale = st['pos'], st['tip'], st['tip_pinned'], st['scale']
     try:
         art.set_position((float(pos[0]), float(pos[1])))
     except Exception:
@@ -506,13 +570,8 @@ def _hist_apply(art, st):
 
 def _history_refresh():
     """После undo/redo: синхронизировать рамки выделения с новыми
-    положениями артистов и перерисовать фигуры."""
-    figs = []
-    for ann, _k in _state['annotations']:
-        f = getattr(ann, 'figure', None)
-        if f is not None and all(f is not g for g in figs):
-            figs.append(f)
-    for f in figs:
+    положениями объектов (подписей и врезок) и перерисовать фигуры."""
+    for f in _editable_figs():
         c = getattr(f, '_pycasso_selection', None)
         if c is not None:
             try:
@@ -601,8 +660,9 @@ class _SelectionModel:
         self.scale_snapshot = None
         self.last = None              # последнее событие модели
 
-    def set_geometry(self, oid, x, y, w, h, px, py):
-        self.objects[oid] = {'x': x, 'y': y, 'w': w, 'h': h, 'px': px, 'py': py}
+    def set_geometry(self, oid, x, y, w, h, px, py, kind='text'):
+        self.objects[oid] = {'x': x, 'y': y, 'w': w, 'h': h, 'px': px,
+                             'py': py, 'kind': kind}
         if oid not in self.order:
             self.order.append(oid)
 
@@ -623,10 +683,17 @@ class _SelectionModel:
         y2 = max(o['y'] + o['h'] for o in objs)
         return {'x': x1, 'y': y1, 'w': x2 - x1, 'h': y2 - y1}
 
-    def hit_object(self, px, py):
-        """Верхний по z объект, чей bbox содержит точку, или None."""
+    def hit_object(self, px, py, kind=None):
+        """Верхний по z объект, чей bbox содержит точку, или None.
+
+        kind ограничивает поиск типом объекта ('text' | 'inset'): врезки
+        лежат в модели после подписей, и без фильтра клик по подписи,
+        накрытой врезкой, не находил бы подпись.
+        """
         for oid in reversed(self.order):
             o = self.objects[oid]
+            if kind is not None and o.get('kind', 'text') != kind:
+                continue
             if o['x'] <= px <= o['x'] + o['w'] and o['y'] <= py <= o['y'] + o['h']:
                 return oid
         return None
@@ -637,10 +704,15 @@ class _SelectionModel:
         Маркеры рисуются в углах РАМКИ (bbox + выступ _SEL_PAD), поэтому
         и захват считается от тех же точек — за нарисованный квадрат
         можно потянуть ровно там, где он нарисован.
+
+        У врезок в этом тикете маркеров нет (ресайз — тикет 03), поэтому
+        масштабирование начинается только с текстовых объектов.
         """
         for oid in self.selection:
-            for name, (cx, cy) in self._corners(
-                    self._padded(self.objects[oid])).items():
+            o = self.objects[oid]
+            if o.get('kind', 'text') != 'text':
+                continue
+            for name, (cx, cy) in self._corners(self._padded(o)).items():
                 if ((px - cx) ** 2 + (py - cy) ** 2) <= _SEL_HANDLE_GRAB ** 2:
                     return (oid, name)
         return None
@@ -651,8 +723,13 @@ class _SelectionModel:
                 'w': o['w'] + 2 * _SEL_PAD, 'h': o['h'] + 2 * _SEL_PAD,
                 'px': o['px'], 'py': o['py']}
 
-    def pointer_down(self, px, py, ctrl):
-        hit = self.hit_object(px, py)
+    def pointer_down(self, px, py, ctrl, hit=None):
+        """Обработка нажатия. hit — уже найденный объект (oid) или None:
+        контроллер передаёт его, когда приоритет попадания решён заранее
+        (подпись внутри врезки должна выделиться, хотя врезка лежит в
+        модели выше)."""
+        if hit is None:
+            hit = self.hit_object(px, py)
         if hit is None:
             # клик по пустому месту — снять выделение
             self.selection = []
@@ -782,17 +859,24 @@ class _SelectionController:
         self._Rect = _Rect
         self.fig = fig
         self.model = _SelectionModel()
-        self.arts = {}   # oid -> артист
+        self.arts = {}   # oid -> артист (подписи/аннотации)
+        # Врезки — отдельная группа oid ПОСЛЕ подписей: прежние числовые
+        # идентификаторы подписей не меняются (тикет inset-axes 02).
+        self.insets = {} # oid -> Axes врезки
         self.frames = {} # oid -> {'rect': patch, 'handles': {corner: patch}}
         self._scale_f_prev = 1.0
         # Снимок «до» для истории (undo/redo) операций, которыми владеет
-        # контроллер (масштабирование и групповое перемещение).
+        # контроллер (масштабирование, групповое и одиночное перемещение
+        # врезки).
         self._hist_before = None
         # метка для тестов (и для очистки рамок из fig.artists)
         self._pycasso_frame_tag = '_pycasso_selection'
 
-        for oid, art in enumerate(self._editable()):
+        arts = self._editable()
+        for oid, art in enumerate(arts):
             self.arts[oid] = art
+        for i, axins in enumerate(self._editable_insets()):
+            self.insets[len(arts) + i] = axins
         self._sync_all()
         setattr(fig, '_pycasso_selection', self)
 
@@ -819,6 +903,23 @@ class _SelectionController:
         return [ann for ann, _k in _state['annotations']
                 if getattr(ann, 'figure', None) is self.fig]
 
+    def _editable_insets(self):
+        """Редактируемые врезки этой фигуры в порядке создания.
+
+        Врезки с явным чужим transform (_pycasso_editable=False) сюда не
+        попадают: их прямоугольник задан в чужих координатах, смещения в
+        них не определены (тикет inset-axes 01).
+        """
+        return [ax for ax in _state['insets']
+                if getattr(ax, '_pycasso_editable', False)
+                and getattr(ax, 'figure', None) is self.fig]
+
+    def _art_of(self, oid):
+        """Объект модели по oid: подпись/аннотация или оси врезки."""
+        if oid in self.insets:
+            return self.insets[oid]
+        return self.arts.get(oid)
+
     def _text_bbox(self, art, renderer):
         # У Annotation.get_window_extent bbox объединяет текст и стрелку:
         # для рамки выделения нужен чистый bbox текста.
@@ -833,6 +934,34 @@ class _SelectionController:
         except Exception:
             return None
 
+    def _inset_rect_px(self, axins):
+        """(x, y, w, h) ЗАДАННОГО прямоугольника врезки в пикселях канваса.
+
+        Считается из _pycasso_bounds (доли РОДИТЕЛЬСКИХ осей) через
+        parent.transAxes, а не из axins.get_window_extent()/get_transform():
+        get_window_extent — только видимая область осей, при aspect='equal'
+        она меньше заданного прямоугольника, а get_transform у осей —
+        IdentityTransform. Позиция — левый нижний угол прямоугольника.
+        """
+        parent = axins._pycasso_parent
+        b = [float(v) for v in axins._pycasso_bounds]
+        tr = parent.transAxes
+        x0, y0 = tr.transform((b[0], b[1]))
+        x1, y1 = tr.transform((b[0] + b[2], b[1] + b[3]))
+        return (float(min(x0, x1)), float(min(y0, y1)),
+                float(abs(x1 - x0)), float(abs(y1 - y0)))
+
+    def _bbox_px(self, oid, renderer):
+        """bbox объекта модели в пикселях канваса (рамка рисуется по нему)."""
+        if oid in self.insets:
+            return self._inset_rect_px(self.insets[oid])
+        art = self.arts.get(oid)
+        if art is None:
+            return None
+        bb = self._text_bbox(art, renderer)
+        return (float(bb.x0), float(bb.y0),
+                float(bb.width), float(bb.height))
+
     def _sync_all(self):
         try:
             renderer = self.fig.canvas.get_renderer()
@@ -846,6 +975,13 @@ class _SelectionController:
                     continue
                 self.model.set_geometry(oid, bb.x0, bb.y0,
                                         bb.width, bb.height, pp[0], pp[1])
+            except Exception:
+                continue
+        for oid, axins in self.insets.items():
+            try:
+                bb = self._inset_rect_px(axins)
+                self.model.set_geometry(oid, bb[0], bb[1], bb[2], bb[3],
+                                        bb[0], bb[1], kind='inset')
             except Exception:
                 continue
 
@@ -884,11 +1020,112 @@ class _SelectionController:
         grab = _Draggable.TIP_GRAB_PX ** 2
         return ((event.x - tip[0]) ** 2 + (event.y - tip[1]) ** 2) <= grab
 
+    def _inset_at(self, px, py):
+        """oid верхней врезки под точкой (px, py) или None.
+
+        Порядок — по zorder, при равенстве — по порядку ОТРИСОВКИ:
+        фигуры в ``fig.axes``, затем дочерние оси каждой фигуры
+        (``child_axes``; ``ax.inset_axes`` добавляет врезку именно туда,
+        поэтому в ``fig.axes`` её нет). Позже добавленная врезка
+        рисуется сверху и получает клик. Реестр (`self.insets`) для этого
+        не годится: порядок регистрации не меняется при remove/re-add.
+        """
+        order = {}
+
+        def walk(ax):
+            order.setdefault(id(ax), len(order))
+            for ch in getattr(ax, 'child_axes', ()):
+                walk(ch)
+
+        for ax in getattr(self.fig, 'axes', ()):
+            walk(ax)
+        best, best_key = None, None
+        for oid, axins in self.insets.items():
+            try:
+                x, y, w, h = self._inset_rect_px(axins)
+            except Exception:
+                continue
+            if not (x <= px <= x + w and y <= py <= y + h):
+                continue
+            try:
+                z = float(axins.get_zorder())
+            except Exception:
+                z = 0.0
+            key = (z, order.get(id(axins), -1))
+            if best is None or key > best_key:
+                best, best_key = oid, key
+        return best
+
+    def _tip_annotation_at(self, px, py, axins):
+        """oid аннотации СО ВРЕЗКИ, чей кончик ближе TIP_GRAB_PX к точке.
+
+        Нужен до выбора врезки: клик по острию стрелки, созданной на осях
+        врезки, — это работа подписи (`_Draggable`), а не перенос врезки
+        (тикет inset-axes 02, критерий «острие важнее врезки»).
+        """
+        grab = _Draggable.TIP_GRAB_PX ** 2
+        best, best_d = None, None
+        for oid, art in self.arts.items():
+            if self._annotation_inset_axes(oid) is not axins:
+                continue
+            if getattr(art, 'arrow_patch', None) is None:
+                continue
+            try:
+                renderer = self.fig.canvas.get_renderer()
+                tip = art._get_position_xy(renderer)
+            except Exception:
+                continue
+            if tip is None:
+                continue
+            d = (px - tip[0]) ** 2 + (py - tip[1]) ** 2
+            if d <= grab and (best_d is None or d < best_d):
+                best, best_d = oid, d
+        return best
+
+    def _annotation_inset_axes(self, oid):
+        """Оси врезки, на которых создана подпись oid, или None."""
+        art = self.arts.get(oid)
+        axes = getattr(art, 'axes', None) if art is not None else None
+        return axes if getattr(axes, '_pycasso_inset', False) else None
+
+    def _selection_has_inset(self):
+        return any(oid in self.insets for oid in self.model.selection)
+
+    def _select_inset(self, oid, px, py):
+        """Одиночное выделение врезки: мультивыделения с врезками в этом
+        тикете нет (Ctrl+клик, групповой перенос — тикет 03)."""
+        # Выделение/подготовку переноса делает модель — не дублируем её
+        # состояние вручную.
+        self.model.pointer_down(px, py, False, hit=oid)
+        # Перемещение врезки ведёт контроллер, а не _Draggable.
+        _selection_suppress[0] = True
+        self._hist_snapshot()
+
+    def _press_text(self, hit, event):
+        """Нажатие по подписи: кончик стрелки отдаётся _Draggable, иначе
+        выделение и подготовку переноса делает модель.
+
+        True — событие обработано контроллером; False — его должен
+        получить _Draggable (захват кончика важнее рамки).
+        """
+        if hit is not None and self._tip_priority(hit, event):
+            return False
+        self.model.pointer_down(event.x, event.y,
+                                self._is_ctrl(event), hit=hit)
+        # при мультивыделении перемещение — задача контроллера;
+        # одиночный drag оставляем обычному _Draggable
+        _selection_suppress[0] = len(self.model.selection) > 1
+        if _selection_suppress[0]:
+            self._hist_snapshot()  # групповое перемещение — тоже действие
+        return True
+
     def _hist_snapshot(self):
-        """Снимок «до» для выделенных артистов (история undo/redo)."""
-        self._hist_before = [(self.arts[oid], _hist_state(self.arts[oid]))
-                             for oid in self.model.selection
-                             if oid in self.arts]
+        """Снимок «до» для выделенных объектов (история undo/redo)."""
+        self._hist_before = []
+        for oid in self.model.selection:
+            obj = self._art_of(oid)
+            if obj is not None:
+                self._hist_before.append((obj, _hist_state(obj)))
 
     def _on_press(self, event):
         if event.x is None or event.y is None or event.button != 1:
@@ -902,16 +1139,37 @@ class _SelectionController:
             self._hist_snapshot()  # масштабирование — действие контроллера
             _selection_suppress[0] = True
         else:
-            hit = self.model.hit_object(event.x, event.y)
-            if hit is not None and self._tip_priority(hit, event):
+            hit = self.model.hit_object(event.x, event.y, kind='text')
+            inset_hit = self._inset_at(event.x, event.y)
+            tip_hit = (self._tip_annotation_at(
+                event.x, event.y, self.insets[inset_hit])
+                if hit is None and inset_hit is not None else None)
+            if tip_hit is not None:
+                # острие стрелки на осях врезки важнее самой врезки: отдаём
+                # нажатие механизму подписей (иначе _select_inset подавит
+                # _Draggable и поедет врезка, а не кончик)
+                hit = tip_hit
+            # Приоритет попадания (тикет inset-axes 02): подписи и
+            # аннотации, созданные НА осях врезки, обрабатываются обычным
+            # механизмом подписей; затем — врезки (верхняя); затем —
+            # подписи других осей. Так клик по подписи внутри врезки не
+            # перехватывается рамкой, а клик по пустому месту врезки не
+            # уходит подписи, лежащей под ней на родительских осях.
+            text_inset = (self._annotation_inset_axes(hit)
+                          if hit is not None else None)
+            text_priority = text_inset is not None and (
+                inset_hit is None or self.insets.get(inset_hit) is text_inset)
+            if text_priority:
+                handled = self._press_text(hit, event)
+            elif inset_hit is not None:
+                self._select_inset(inset_hit, event.x, event.y)
+                handled = True
+            else:
+                handled = self._press_text(hit, event)
+            if not handled:
+                # кончик стрелки — забирает _Draggable
                 self._refresh_frames()
                 return
-            self.model.pointer_down(event.x, event.y, self._is_ctrl(event))
-            # при мультивыделении перемещение — задача контроллера;
-            # одиночный drag оставляем обычному _Draggable
-            _selection_suppress[0] = len(self.model.selection) > 1
-            if _selection_suppress[0]:
-                self._hist_snapshot()  # групповое перемещение — тоже действие
         self._refresh_frames()
         self.fig.canvas.draw_idle()
 
@@ -932,10 +1190,13 @@ class _SelectionController:
             self._refresh_frames()
             self.fig.canvas.draw_idle()
             return
-        # начало перемещения: только при мультивыделении (одиночный drag
-        # делает _Draggable); без выделения делать нечего. Сразу применяем
-        # и первую дельту: события motion могут приходить поштучно.
-        if len(m.selection) > 1 and m.begin_move_if_needed(event.x, event.y):
+        # начало перемещения: врезку контроллер тянет всегда (у _Draggable
+        # нет позиции осей), подписи — только при мультивыделении
+        # (одиночный drag делает _Draggable); без выделения делать нечего.
+        # Сразу применяем и первую дельту: события motion могут приходить
+        # поштучно.
+        if (m.selection and (self._selection_has_inset() or len(m.selection) > 1)
+                and m.begin_move_if_needed(event.x, event.y)):
             m.pointer_move(event.x, event.y)
             self._apply_move()
             self._refresh_frames()
@@ -966,10 +1227,32 @@ class _SelectionController:
         dx = self.model.last.get('dx', 0.0)
         dy = self.model.last.get('dy', 0.0)
         for oid, s in self.model.move_snapshot['items'].items():
-            art = self.arts.get(oid)
-            if art is None:
+            obj = self._art_of(oid)
+            if obj is None:
                 continue
-            self._set_pos_px(art, (s['px'] + dx, s['py'] + dy))
+            if oid in self.insets:
+                self._move_inset_px(obj, s['px'] + dx, s['py'] + dy)
+            else:
+                self._set_pos_px(obj, (s['px'] + dx, s['py'] + dy))
+
+    def _move_inset_px(self, axins, x_px, y_px):
+        """Перенос врезки: левый нижний угол в пикселях -> доли
+        родительских осей; прямоугольник применяется сразу, размер
+        (w/h) не меняется — ресайз в тикете 03."""
+        try:
+            parent = axins._pycasso_parent
+            fx, fy = parent.transAxes.inverted().transform(
+                (float(x_px), float(y_px)))
+            b = axins._pycasso_bounds
+            _apply_inset_bounds(axins, (fx, fy, b[2], b[3]))
+            return True
+        except Exception as exc:
+            # motion приходит на каждый пиксель — предупреждаем один раз,
+            # чтобы не залить консоль; редактор продолжает работать.
+            if not getattr(self, '_inset_move_warned', False):
+                self._inset_move_warned = True
+                print(f"[pycasso] Не удалось переместить врезку: {exc}")
+            return False
 
     def _apply_scale(self, f):
         ratio = f / self._scale_f_prev
@@ -1037,30 +1320,34 @@ class _SelectionController:
         except Exception:
             return
         for oid in self.model.selection:
-            art = self.arts.get(oid)
-            if art is None:
-                continue
             try:
-                bb = self._text_bbox(art, renderer)
+                bb = self._bbox_px(oid, renderer)
             except Exception:
+                continue
+            if bb is None:
                 continue
             fr = self.frames.get(oid)
             if fr is None:
-                fr = self._make_frames()
+                # У врезки в этом тикете только рамка, без угловых маркеров:
+                # ресайз — тикет 03.
+                fr = self._make_frames(with_handles=oid not in self.insets)
                 self.frames[oid] = fr
-            fr['rect'].set_bounds(bb.x0 - _SEL_PAD, bb.y0 - _SEL_PAD,
-                                  bb.width + 2 * _SEL_PAD,
-                                  bb.height + 2 * _SEL_PAD)
-            corners = {'nw': (bb.x0 - _SEL_PAD, bb.y0 - _SEL_PAD),
-                       'ne': (bb.x1 + _SEL_PAD, bb.y0 - _SEL_PAD),
-                       'sw': (bb.x0 - _SEL_PAD, bb.y1 + _SEL_PAD),
-                       'se': (bb.x1 + _SEL_PAD, bb.y1 + _SEL_PAD)}
+            x, y, w, h = bb
+            fr['rect'].set_bounds(x - _SEL_PAD, y - _SEL_PAD,
+                                  w + 2 * _SEL_PAD,
+                                  h + 2 * _SEL_PAD)
+            if not fr['handles']:
+                continue
+            corners = {'nw': (x - _SEL_PAD, y - _SEL_PAD),
+                       'ne': (x + w + _SEL_PAD, y - _SEL_PAD),
+                       'sw': (x - _SEL_PAD, y + h + _SEL_PAD),
+                       'se': (x + w + _SEL_PAD, y + h + _SEL_PAD)}
             for name, (cx, cy) in corners.items():
                 fr['handles'][name].set_bounds(
                     cx - _SEL_HANDLE_SIZE / 2, cy - _SEL_HANDLE_SIZE / 2,
                     _SEL_HANDLE_SIZE, _SEL_HANDLE_SIZE)
 
-    def _make_frames(self):
+    def _make_frames(self, with_handles=True):
         tr = self._mtrans.IdentityTransform()
         rect = self._Rect((0, 0), 1, 1, fill=False,
                           edgecolor=_SEL_COLOR, linewidth=1,
@@ -1069,14 +1356,15 @@ class _SelectionController:
         rect._pycasso_frame = True
         self.fig.add_artist(rect)
         handles = {}
-        for name in ('nw', 'ne', 'sw', 'se'):
-            hp = self._Rect((0, 0), 1, 1, facecolor='white',
-                            edgecolor=_SEL_COLOR, linewidth=1.5,
-                            transform=tr, clip_on=False, zorder=1e6 + 1,
-                            visible=False)
-            hp._pycasso_frame = True
-            self.fig.add_artist(hp)
-            handles[name] = hp
+        if with_handles:
+            for name in ('nw', 'ne', 'sw', 'se'):
+                hp = self._Rect((0, 0), 1, 1, facecolor='white',
+                                edgecolor=_SEL_COLOR, linewidth=1.5,
+                                transform=tr, clip_on=False, zorder=1e6 + 1,
+                                visible=False)
+                hp._pycasso_frame = True
+                self.fig.add_artist(hp)
+                handles[name] = hp
         return {'rect': rect, 'handles': handles}
 
     def disconnect(self):
@@ -1508,11 +1796,14 @@ def _selection_controllers(figs):
 
 def _snapshot_annotation_state():
     """
-    Снимок состояния всех наших артистов (тикет 02 keyboard-history).
-    Общий компонент bare-редактора и pyplot-ветки (тикет 04): вызывается
-    ДО включения drag — выход по Esc/крестику возвращает артистов ровно
-    к этому состоянию (ни одна правка сессии не «протекает» в последующий
-    savefig() того же процесса).
+    Снимок состояния всех наших артистов и врезок (тикет 02
+    keyboard-history). Общий компонент bare-редактора и pyplot-ветки
+    (тикет 04): вызывается ДО включения drag — выход по Esc/крестику
+    возвращает объекты ровно к этому состоянию (ни одна правка сессии не
+    «протекает» в последующий savefig() того же процесса).
+
+    Для врезок снимок — прямоугольник в долях родительских осей
+    (_pycasso_bounds): позиция в координатах вызова, без пикселей.
     """
     snaps = []
     for ann, _k in _state['annotations']:
@@ -1530,12 +1821,26 @@ def _snapshot_annotation_state():
             # annotation_clip=False — при отмене возвращаем как было)
             s['annotation_clip'] = ann.get_annotation_clip()
         snaps.append((ann, s))
+    for axins in _state['insets']:
+        if not getattr(axins, '_pycasso_editable', False):
+            continue
+        b = getattr(axins, '_pycasso_bounds', None)
+        if b is None:
+            continue
+        snaps.append((axins, {'inset_bounds': tuple(float(v) for v in b)}))
     return snaps
 
 
 def _restore_annotation_state(snaps):
-    """Откат артистов к снимку _snapshot_annotation_state()."""
+    """Откат артистов и врезок к снимку _snapshot_annotation_state()."""
     for ann, s in snaps:
+        if 'inset_bounds' in s:
+            try:
+                _apply_inset_bounds(ann, s['inset_bounds'])
+            except Exception as e:
+                print(f"[pycasso] Не удалось вернуть прямоугольник врезки "
+                      f"({type(e).__name__}: {e}).")
+            continue
         try:
             ann.set_position(s['position'])
             if 'xy' in s:
@@ -1569,14 +1874,10 @@ def _enable_drag_and_save():
     метку `fig._pycasso_close_save` (False/True) в своих обработчиках
     (_bind_escape_to_windows) до закрытия окна.
     """
-    if not _state['annotations']:
-        print("[pycasso] Нет аннотаций/текста для редактирования")
+    figs = _editable_figs()
+    if not figs:
+        print("[pycasso] Нет аннотаций/текста и врезок для редактирования")
         return
-    figs = []
-    for ann, _ in _state['annotations']:
-        f = getattr(ann, 'figure', None)
-        if f is not None and all(f is not g for g in figs):
-            figs.append(f)
     controllers = _selection_controllers(figs)
 
     # Снимок артистов ДО включения drag: точка отката Esc/крестика.
@@ -1646,7 +1947,8 @@ def _enable_drag_and_save():
                   f"({type(e).__name__}: {e}).")
 
     print("[pycasso] Редактор: перетащите аннотации/текст (и кончики "
-          "стрелок — рядом с остриём). Enter — сохранить и выйти, "
+          "стрелок — рядом с остриём) или врезку — за её тело. Enter — "
+          "сохранить и выйти, "
           "Esc/крестик — отмена без сохранения. Клик выделяет объект "
           "рамкой, тяните за угловые квадраты — пропорциональное "
           "растягивание; Ctrl+клик — мультивыделение. "
@@ -1877,10 +2179,9 @@ def _detach_all_figs():
         except Exception:
             pass
     # фигуры без менеджера (например, окно редактора уже закрыли),
-    # на которых остались наши аннотации, тоже нужно вернуть:
-    for ann, _k in _state['annotations']:
-        fig = getattr(ann, 'figure', None)
-        if fig is not None and all(fig is not f for f in figs):
+    # на которых остались наши подписи/врезки, тоже нужно вернуть:
+    for fig in _editable_figs():
+        if all(fig is not f for f in figs):
             figs.append(fig)
     return figs
 
@@ -1918,11 +2219,11 @@ def _reattach_figs(figs):
 
 
 def _annotations_figs_registered():
-    """True, если фигуры с нашими аннотациями сейчас зарегистрированы в pyplot."""
+    """True, если фигуры с нашими подписями/врезками зарегистрированы в pyplot."""
     from matplotlib import _pylab_helpers
     managers = _pylab_helpers.Gcf.get_all_fig_managers()
-    ann_figs = [ann.figure for ann, _k in _state['annotations']]
-    return any(mng.canvas.figure is f for mng in managers for f in ann_figs)
+    our_figs = _editable_figs()
+    return any(mng.canvas.figure is f for mng in managers for f in our_figs)
 
 
 def _snapshot_figs(figs):
@@ -2402,12 +2703,8 @@ def _run_bare_editor():
               f"использую запасной путь с переключением backend.")
         return False
 
-    # Фигуры, на которых лежат наши аннотации.
-    figs = []
-    for ann, _k in _state['annotations']:
-        f = getattr(ann, 'figure', None)
-        if f is not None and all(f is not g for g in figs):
-            figs.append(f)
+    # Фигуры, на которых лежат наши подписи и/или редактируемые врезки.
+    figs = _editable_figs()
     if not figs:
         return False
 
@@ -2470,7 +2767,8 @@ def _run_bare_editor():
         canvas.draw_idle()
         windows.append((fig, win, ew, eh, Wf, Hf, dpi_eff))
 
-    root.title("pycasso: перетащите подписи; Enter — сохранить, Esc — отмена")
+    root.title("pycasso: перетащите подписи/врезки; Enter — сохранить, "
+               "Esc — отмена")
 
     # Контроллеры выделения — ДО enable_dragging: их обработчик нажатия
     # должен срабатывать раньше обычного drag (см. _SelectionController).
@@ -2537,7 +2835,8 @@ def _run_bare_editor():
     root.bind_all('<Return>', _on_enter)
     root.bind_all('<KP_Enter>', _on_enter)  # Enter на цифровой клавиатуре
 
-    print("[pycasso] Редактор: перетащите подписи (и кончики стрелок), "
+    print("[pycasso] Редактор: перетащите подписи (и кончики стрелок) или "
+          "врезку — за её тело; "
           "выделение рамкой, Ctrl+клик — мультивыделение. "
           "Enter — сохранить и выйти, Esc/крестик — отмена без сохранения.")
 
@@ -2606,7 +2905,7 @@ def _run_bare_editor():
 
 def interactive(show_now=False):
     """
-    Включает интерактивный редактор аннотаций и текстов
+    Включает интерактивный редактор аннотаций, текстов и врезок
     (всё, что создано через pycasso.annotate и pycasso.text).
 
     1. На статичном backend'е (Agg, а в Spyder/Jupyter — inline
@@ -2655,11 +2954,7 @@ def interactive(show_now=False):
     """
     # Уже в редакторе (subprocess) или backend уже интерактивный:
     if _INTERACTIVE_MODE or not _is_static_backend():
-        figs = []
-        for ann, _k in _state['annotations']:
-            f = getattr(ann, 'figure', None)
-            if f is not None and all(f is not g for g in figs):
-                figs.append(f)
+        figs = _editable_figs()
         snap = _snapshot_figs(figs)
         _pin_interactive_window_geometry()
         _enable_drag_and_save()
@@ -2672,8 +2967,8 @@ def interactive(show_now=False):
             _install_show_restore(snap)
         return
 
-    if not _state['annotations']:
-        print("[pycasso] Нет аннотаций/текста для редактирования")
+    if not _has_editable():
+        print("[pycasso] Нет аннотаций/текста и врезок для редактирования")
         return
 
     # Основной путь: собственное окно редактора с точными размером и dpi.

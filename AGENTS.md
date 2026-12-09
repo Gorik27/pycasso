@@ -56,7 +56,7 @@ pycasso_pyplot/            ← ВЕСЬ проект — эта папка, он
 │   └── __init__.py        # вся библиотека, единственный файл кода
 ├── tests/                 # тесты; вынесены из pycasso/, чтобы пакет оставался чистым
 │   ├── run_all.py         # раннер: сводка PASS/FAIL/SKIP, tmp-папка на тест
-│   └── test_*.py          # 21 тест (см. раздел 9)
+│   └── test_*.py          # 25 тестов (см. раздел 9)
 ├── example.py             # демо: тексты + аннотации со стрелками
 ├── pyproject.toml         # имя pycasso-pyplot, версия 0.1.0, matplotlib>=3.8
 ├── README.md              # краткая заметка об установке
@@ -595,13 +595,17 @@ Qt-теста; нет matplotlib_inline — `test_inline_backend`. Код воз
 (`python tests\test_arrow_tip.py`) — но его артефакты (`t*.json`)
 появятся в текущем каталоге.
 
-### Состав (21 тест)
+### Состав (25 тестов)
 
 - Совсем без окон: `test_inset_axes_api` (тикет inset-axes 01: API
   `pcs.inset_axes`, имена/ошибки, реестр `_state['insets']`, JSON
   формата 2 с секциями `texts`/`insets`, восстановление offset и
   size_scale, минимум 0.05, старый плоский JSON — синтетикой на Agg,
   см. §18; тикет `.scratch/inset-axes/issues/01-…md`),
+  `test_inset_drag` (Тест 22, тикет inset-axes 02: перенос врезки,
+  приоритеты попадания, рамка без маркеров, история, Esc/Enter,
+  `_reload_and_apply_positions`, фигура только с врезкой открывает
+  редактор — синтетикой на Agg, см. §19),
   `test_arrow_tip` (drag кончика + JSON + совместимость
   форматов), `test_backend_detection` (бывш. `test_plta.py`: детекция
   бэкенда через **фейковый** GUI-бэкенд `fakegui`, перенос фигур,
@@ -621,7 +625,14 @@ Qt-теста; нет matplotlib_inline — `test_inline_backend`. Код воз
   `test_bare_editor_drag`, `test_bare_editor_escape` (четыре раунда:
   Esc на canvas и на root — отмена, Enter — сохранение, «крестик» через
   вызов команды WM_DELETE_WINDOW — отмена; тикет 02 keyboard-history,
-  см. §15), `test_figure_and_ax` (figure(num=...), ax=),
+  см. §15), `test_inset_drag_bare` (Тест 23, bare-редактор: Enter
+  сохраняет offset врезки, Esc отменяет и возвращает прямоугольник,
+  фигура только с врезкой открывает редактор; тикет inset-axes 02),
+  `test_inset_drag_tkagg` (Тест 24, pyplot-ветка TkAgg: Enter/Esc,
+  рамки не остаются в `fig.artists`), `test_subprocess_inset`
+  (Тест 25, subprocess-редактор: Esc в ребёнке не сдвигает врезку
+  родителя, Enter применяет offset), `test_figure_and_ax`
+  (figure(num=...), ax=),
   `test_figure_dpi500` (вписывание в экран), `test_oversized_fig`,
   `test_fallback_backend` (запасной путь switch_backend + восстановление
   геометрии; открывает TkAgg-окно — то есть НЕ «без GUI», вопреки ранним
@@ -672,12 +683,14 @@ Qt-теста; нет matplotlib_inline — `test_inline_backend`. Код воз
 
 ### Статус
 
-`PASS 21 / FAIL 0 / SKIP 0` — полный раннер `tests/run_all.py`, реальный
+`PASS 25 / FAIL 0 / SKIP 0` — полный раннер `tests/run_all.py`, реальный
 рабочий стол пользователя 2026-12-09 (Windows, экран 1920×1080; conda-env
 `pip`: Python 3.13.7, matplotlib 3.10.8, Tk 8.6, PyQt6; из DSH-сессии
 раннер запускается разовой командой с полным доступом — §8). Включая
-новый `test_inset_axes_api` (Тест 21, тикет inset-axes 01, §18) и
-переведённые на JSON формата 2 чтения во всех тестах; ранее —
+новые `test_inset_drag` (Тест 22), `test_inset_drag_bare` (23),
+`test_inset_drag_tkagg` (24), `test_subprocess_inset` (25) тикета
+inset-axes 02 (§19), `test_inset_axes_api` (Тест 21, тикет inset-axes 01,
+§18) и переведённые на JSON формата 2 чтения во всех тестах; ранее —
 `test_escape_pinned_tkagg` (переписан), `test_subprocess_esc_enter`
 (Тест 20), обновлённые `test_tk_terminal_show`/`test_qt_terminal`/
 `test_qt_show_e2e` под семантику тикета 04 (§17). Нюанс среды: живое
@@ -1044,17 +1057,17 @@ Tk отвечает `no keycode for keysym "z"` (Esc/Return от расклад�
 если его нет (сам факт bind на Toplevel проверяется всегда; undo
 покрыт canvas-путём).
 
-Статус тикета: done; полный раннер `PASS 21 / FAIL 0 / SKIP 0` на
+Статус тикета: done; полный раннер `PASS 25 / FAIL 0 / SKIP 0` на
 рабочем столе пользователя 2026-12-09 (Windows, mpl 3.10.8, conda-env
-`pip`; 21-й тест добавлен тикетом inset-axes 01, §18). Ручной прогон
+`pip`; тесты 22–25 добавлены тикетом inset-axes 02, §19). Ручной прогон
 `example.py` мышью не выполнялся.
 
 ## 18. Врезки (дочерние оси) и JSON формат 2 (тикет inset-axes 01)
 
 Постановка: `.scratch/inset-axes/issues/01-inset-axes-api-and-json.md`.
-Дальнейшие тикеты серии (`02` — перетаскивание/ресайз мышью, `03` —
-история действий) опираются на контракт ниже; сам тикет 01 — только
-API, реестр и сохранение/восстановление прямоугольника.
+Дальнейшие тикеты серии (`02` — перенос врезки мышью, `03` — ресайз
+углами и документация) опираются на контракт ниже; сам тикет 01 —
+только API, реестр и сохранение/восстановление прямоугольника.
 
 Публичный API (`pycasso/__init__.py:1138`):
 
@@ -1123,5 +1136,115 @@ JSON формат 2 (полное описание — §4):
 bounds, формат 2, восстановление offset+size_scale, clamp 0.05, старый
 плоский JSON, `_reload_and_apply_positions`. Все существующие тесты,
 читавшие выходной JSON, переведены на `json.load(...)['texts']`
-(старые входные форматы не менялись). Статус: полный раннер
-`PASS 21 / FAIL 0 / SKIP 0` (Windows, 2026-12-09).
+(старые входные форматы не менялись). Статус на момент тикета 01:
+`PASS 21 / FAIL 0 / SKIP 0`; после тикета 02 — `PASS 25` (§9).
+
+## 19. Перетаскивание врезки мышью (тикет inset-axes 02)
+
+Постановка: `.scratch/inset-axes/issues/02-inset-drag-editor.md`.
+Объём тикета — ТОЛЬКО перенос врезки за её тело: угловых маркеров и
+ресайза у врезок нет (это тикет 03). Подписи и врезки обслуживает один
+`_SelectionController`; у врезок отдельная группа oid ПОСЛЕ подписей,
+чтобы прежние числовые идентификаторы подписей (модель выделения,
+история, тесты) не менялись.
+
+Состав контроллера:
+
+- `_editable_figs()` (`pycasso/__init__.py:122`) — фигуры, где есть что
+  редактировать: подписи и/или РЕДАКТИРУЕМЫЕ врезки. Заменил три копии
+  сбора фигур в `_enable_drag_and_save`, `_run_bare_editor`,
+  `interactive`; используется ещё в `_history_refresh`,
+  `_detach_all_figs`, `_annotations_figs_registered`. Следствие: фигура
+  ТОЛЬКО с врезкой теперь тоже открывает редактор (раньше `interactive`
+  печатал «нет аннотаций» и выходил).
+- `_has_editable()` — guard `interactive()` по РЕЕСТРУ: подписи есть
+  или есть редактируемая врезка. Отдельно от `_editable_figs()`:
+  синтетический артист без фигуры (`tests/test_backend_detection.py`)
+  должен доходить до subprocess-ветки, а не упираться в «нет
+  аннотаций» из-за пустого списка фигур.
+- `self.insets` — `oid -> Axes` врезки; oid начинаются с
+  `len(self.arts)`. В группу попадают только `_pycasso_editable` и
+  только своя фигура (`axins.figure is self.fig`); врезки с явным
+  чужим `transform` не попадают никуда (правило §18).
+- `_inset_rect_px(axins)` — `(x, y, w, h)` ЗАДАННОГО прямоугольника в
+  пикселях: `_pycasso_bounds` (доли родительских осей) через
+  `parent.transAxes.transform` двух углов; позиция — левый нижний угол.
+  НЕЛЬЗЯ брать `get_window_extent()`/`get_transform()` (см. §18:
+  видимая область при `aspect='equal'` и `IdentityTransform`).
+- Модель: `set_geometry(..., kind='text'|'inset')`; `hit_object(px, py,
+  kind=None)` умеет фильтровать по типу; `handle_at` пропускает врезки
+  (маркеров нет); `pointer_down(px, py, ctrl, hit=None)` принимает уже
+  найденный oid.
+- `_hist_state(art)` теперь dict: для врезки `{'kind':'inset','bounds':
+  tuple|None}`, для подписи `{'kind':'text','pos','tip','tip_pinned',
+  'scale'}`; `_hist_equal`/`_hist_apply` переписаны под это, для врезки
+  применяется `_apply_inset_bounds`.
+
+Приоритет попадания при нажатии (`_on_press`):
+
+1. угловые маркеры выделенных подписей (прежнее поведение);
+2. если подпись/аннотация создана НА осях врезки (`art.axes` с
+   `_pycasso_inset`) и эта врезка — верхняя под курсором (или курсор вне
+   врезок) — обычный путь подписей (tip важнее);
+2a. острие стрелки на осях врезки ищется ДО выбора врезки
+   (`_tip_annotation_at`, радиус `TIP_GRAB_PX`): острие лежит вне bbox
+   текста, и без этой проверки клик по нему выделял бы врезку и
+   `_selection_suppress` глушил бы `_Draggable` — ехала бы врезка, а не
+   кончик;
+3. иначе верхняя врезка под курсором (`zorder`, при равенстве — порядок
+   ОТРИСОВКИ: обход `fig.axes` и `child_axes`; `ax.inset_axes` кладёт
+   врезку в `child_axes`, а не в `fig.axes`);
+4. иначе обычный путь подписей родительских осей.
+
+Именно поэтому `pointer_down` вызывается с `hit=hit`: в модели врезки
+лежат ПОСЛЕ подписей, и без явного hit подпись, накрытая врезкой,
+проиграла бы врезке. Пустое место по-прежнему снимает выделение. Главные
+оси, twinx/twiny и любые не-`pcs.inset_axes` оси объектами не являются.
+
+Перенос и рамка:
+
+- Одиночный drag врезки делает контроллер, а не `_Draggable` (у того нет
+  позиции Axes): `_select_inset` выставляет `_selection_suppress=True`,
+  `_on_motion` при `_selection_has_inset()` вызывает
+  `_move_inset_px`. Пиксели → доли осей через
+  `parent.transAxes.inverted()`; `w/h` НЕ меняются (ресайз — тикет 03).
+- Рамка врезки — тот же `_make_frames`, но `with_handles=False`: только
+  прямоугольник вокруг заданного прямоугольника, `_SEL_PAD` и стиль как
+  у подписей. Одиночный клик без движения (порог 3 px) в историю не
+  пишется; перенос — ровно одно действие (снимок при press, push при
+  release).
+- `Esc`/крестик откатывают прямоугольник: `_snapshot_annotation_state`
+  добавляет `(axins, {'inset_bounds': ...})`, `_restore_annotation_state`
+  узнаёт запись по ключу и вызывает `_apply_inset_bounds` (ошибка одной
+  врезки печатается и не мешает остальным).
+- `Enter` пишет `offset` = текущий левый нижний угол минус
+  `_pycasso_base_bounds`; `size_scale` этим тикетом не меняется. После
+  закрытия редактора временные artists удалены из `fig.artists`, в
+  `savefig()` их нет.
+- Subprocess: после дочернего процесса `_reload_and_apply_positions()`
+  применяет сохранённые offset и к врезкам родителя (живые Axes).
+
+Ловушки тестов:
+
+- Синтетический `MouseEvent` создавать с `button=1`: контроллер в
+  `_on_press` проверяет `event.button != 1` и молча игнорирует событие
+  (в bare-редакторе это выглядит как «drag не сработал»).
+- `pycasso.init(<name>)` в середине сценария сбрасывает `_state`; тесты
+  снимков/истории делают либо до смены сессии, либо через
+  `reset_state()` с сохранённым `SNAP = _snapshot_annotation_state()`.
+
+Тесты (добавлены в `tests/run_all.py`):
+
+- `test_inset_drag.py` (Тест 22, Agg, без окон): состав/порядок oid,
+  геометрия из bounds, перенос и рамка, порог, приоритеты (подпись в
+  врезке / подпись под врезкой / пустое место / twin / нередактируемая
+  врезка), две перекрывающиеся врезки (zorder и порядок создания),
+  Esc-снимок, undo/redo одним шагом, Enter в json без `size_scale`,
+  повторный запуск по json, фигура только с врезкой открывает редактор.
+- `test_inset_drag_bare.py` (Тест 23, Tk): перенос внутри живого
+  bare-редактора, Enter/`Esc`, фигура только с врезкой.
+- `test_inset_drag_tkagg.py` (Тест 24, TkAgg): то же в pyplot-ветке
+  через `interactive()` + `event_generate('<Return>')/('<Escape>')`.
+- `test_subprocess_inset.py` (Тест 25, Tk): реальный дочерний процесс
+  сам тянет врезку; Esc — родитель не меняет прямоугольник, Enter —
+  `_reload_and_apply_positions()` применяет offset к живой врезке.

@@ -66,11 +66,15 @@ def _build_plan():
         ('test_selection_resize.py', True),
         ('test_json_size_persistence.py', True),
         ('test_inset_axes_api.py', True),
+        ('test_inset_drag.py', True),
         ('test_undo_redo.py', True),
         # --- нужен Tk (окно редактора/TkAgg; тесты закрывают его сами) ---
         ('test_bare_editor_geom.py', tk or no_tk),
         ('test_bare_editor_drag.py', tk or no_tk),
         ('test_bare_editor_escape.py', tk or no_tk),
+        ('test_inset_drag_bare.py', tk or no_tk),
+        ('test_inset_drag_tkagg.py', tk or no_tk),
+        ('test_subprocess_inset.py', tk or no_tk),
         ('test_inline_backend.py', (tk and inline)
             or 'нет Tk и/или matplotlib_inline'),
         ('test_fallback_backend.py', tk or no_tk),
