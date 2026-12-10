@@ -1255,8 +1255,14 @@ class _SelectionController:
         пустым event.buttons. Тогда без принудительного завершения объект
         «прилипает» к курсору (жалоба: врезка едет за мышью и после
         отпускания, клик её не отпускает)."""
-        if self.model.mode != 'idle':
-            self.model.pointer_up()
+        # pointer_up вызывается ВСЕГДА: после простого клика без движения
+        # mode остаётся 'idle', но drag_start уже записан press'ом — если
+        # его не снять, следующее движение мыши (без кнопки) начнёт
+        # «фантомный» перенос, врезка уедет за курсором и будет ловить
+        # все последующие клики (жалоба: выделение не снимается).
+        was_active = self.model.mode != 'idle'
+        self.model.pointer_up()
+        if was_active:
             self._sync_all()
             self._refresh_frames()
             self.fig.canvas.draw_idle()

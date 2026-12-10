@@ -239,6 +239,30 @@ assert len(pycasso._editor_history.undo_stack) == 0, \
     'клик по врезке без движения попал в историю'
 print('ok 4: клик без движения не двигает врезку и не пишет историю')
 
+# --- 4b) клик без движения не оставляет drag_start -----------------------
+# Регрессия: после press+release без движения mode остаётся 'idle', но
+# drag_start, записанный press'ом, раньше не снимался. Следующее движение
+# мыши без кнопки начинало «фантомный» перенос: врезка уезжала за
+# курсором, оставалась под ним и ловила все следующие клики, поэтому
+# выделение «не снималось».
+send(canvas, 'button_press_event', px, py)
+send(canvas, 'button_release_event', px, py)
+assert ctl.model.drag_start is None, \
+    f'клик без движения оставил drag_start={ctl.model.drag_start}'
+b_click = bounds(zoom)
+send(canvas, 'motion_notify_event', px + 40, py + 25)
+close(bounds(zoom), b_click, tol=1e-12,
+      what='врезка поехала за курсором после клика без движения')
+assert ctl.model.drag_start is None, \
+    'движение без кнопки после клика снова записало drag_start'
+qx, qy = ax.transAxes.transform((0.25, 0.15))
+send(canvas, 'button_press_event', qx, qy)
+send(canvas, 'button_release_event', qx, qy)
+assert not ctl.model.selection, \
+    f'клик по пустому месту не снял выделение: {ctl.model.selection}'
+pycasso._editor_history.reset()
+print('ok 4b: клик без движения не оставляет drag_start, выделение снимается')
+
 # --- 5) приоритет: подпись НА осях врезки двигается сама ------------------
 z_before = bounds(zoom)
 p_inner0 = inner.get_position()
