@@ -47,11 +47,12 @@ import pycasso
 PAD = 6.0  # выступ рамки за bbox (_SEL_PAD)
 
 
-def send(canvas, name, x=None, y=None, button=1, key=None):
+def send(canvas, name, x=None, y=None, button=1, key=None, buttons=None):
     if x is None:
         ev = CloseEvent(name, canvas)
     else:
-        ev = MouseEvent(name, canvas, x, y, button=button, key=key)
+        ev = MouseEvent(name, canvas, x, y, button=button, key=key,
+                        buttons=buttons)
     canvas.callbacks.process(name, ev)
 
 
@@ -365,6 +366,73 @@ px, py = empty_point_of(zoom)
 drag(canvas, px, py, 10, 5)
 assert hist.redo() is False, 'redo доступен после нового действия'
 print('ok 10: Ctrl+Z/Ctrl+Y — один шаг на перенос врезки')
+
+# --- 10b) потерянный button_release: motion без кнопок завершает перенос ----
+# Реальный GUI может не прислать button_release_event, если кнопку отпустили
+# вне канваса/окна. Тогда motion-события приходят уже с пустым event.buttons,
+# а event.button остаётся равным 1 — по нему «липкий» перенос не поймать.
+reset_state()
+hist = pycasso._editor_history
+b0 = bounds(zoom)
+px, py = empty_point_of(zoom)
+send(canvas, 'button_press_event', px, py)
+send(canvas, 'motion_notify_event', px + 10, py + 6, buttons={1})
+send(canvas, 'motion_notify_event', px + 25, py + 15, buttons={1})
+b_last = bounds(zoom)
+assert b_last != b0, 'перенос не применился'
+assert ctl.model.mode == 'moving', ctl.model.mode
+# release потерян; следующий motion сообщает, что кнопок не нажато
+send(canvas, 'motion_notify_event', px + 80, py + 60,
+     buttons=frozenset())
+assert ctl.model.mode == 'idle', \
+    f'потерянный release не завершил перенос: mode={ctl.model.mode}'
+close(bounds(zoom), b_last, tol=1e-12,
+      what='motion без кнопок не должен двигать врезку')
+assert len(hist.undo_stack) == 1, \
+    f'действие не попало в историю: {len(hist.undo_stack)}'
+# последующие движения без кнопки врезку не двигают
+send(canvas, 'motion_notify_event', px + 120, py + 90,
+     buttons=frozenset())
+close(bounds(zoom), b_last, tol=1e-12, what='врезка продолжает ехать')
+assert hist.undo() and bounds(zoom) == b0
+print('ok 10b: потерянный button_release завершает перенос, врезка не «липнет»')
+
+# --- 10c) потерянный release у подписи: _Draggable тоже завершает drag ------
+# Та же ловушка была у обычного перетаскивания текста: press не сбрасывался,
+# и подпись ехала за курсором до следующего клика.
+reset_state()
+canvas.draw()
+tx, ty = center_of(bbox_of(inner))
+pos0 = tuple(inner.get_position())
+send(canvas, 'button_press_event', tx, ty)
+send(canvas, 'motion_notify_event', tx + 20, ty + 10, buttons={1})
+pos1 = tuple(inner.get_position())
+assert pos1 != pos0, 'подпись не сдвинулась'
+send(canvas, 'motion_notify_event', tx + 80, ty + 40,
+     buttons=frozenset())
+assert inner._draggable.press is None, 'потерянный release не завершил drag'
+assert tuple(inner.get_position()) == pos1, 'подпись продолжает ехать'
+print('ok 10c: потерянный release завершает и drag подписи')
+
+# --- 10d) нажатие после потерянного release фиксирует прошлый drag ---------
+# Клик мышью не должен «съедать» незавершённое действие из истории: сначала
+# завершаем старый drag (с записью в историю), потом обрабатываем нажатие.
+reset_state()
+hist = pycasso._editor_history
+b0 = bounds(zoom)
+px, py = empty_point_of(zoom)
+send(canvas, 'button_press_event', px, py)
+send(canvas, 'motion_notify_event', px + 10, py + 6, buttons={1})
+send(canvas, 'motion_notify_event', px + 20, py + 12, buttons={1})
+b1 = bounds(zoom)
+assert b1 != b0
+# release потерян; пользователь сразу кликает по пустому месту
+send(canvas, 'button_press_event', 4, 4)
+assert ctl.model.mode == 'idle', ctl.model.mode
+assert len(hist.undo_stack) == 1, \
+    f'незавершённый drag потерян в истории: {len(hist.undo_stack)}'
+assert hist.undo() and bounds(zoom) == b0
+print('ok 10d: нажатие после потерянного release пишет прошлый drag в историю')
 
 # --- 11) Enter: offset в json, size_scale нет, рамок в фигуре нет ---------
 reset_state()

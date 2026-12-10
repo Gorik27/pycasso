@@ -309,6 +309,9 @@ class _Draggable:
         # Снимок «до» для истории (undo/redo): берётся при захвате,
         # попадает в стек при отпускании кнопки — см. _EditorHistory.
         self._hist_before = None
+        # Признак, что бэкенд в этом drag'е сообщал реальное состояние
+        # кнопок (см. _on_motion): пустой набор тогда = release потерян.
+        self._buttons_seen = False
         canvas = ann.figure.canvas
         self.cids = [
             canvas.mpl_connect('button_press_event', self._on_press),
@@ -370,6 +373,11 @@ class _Draggable:
             return  # нажатие захвачено выделением (рамка/группа) — см. контроллер
         if event.x is None or event.y is None:
             return
+        if self.press is not None:
+            # Предыдущий drag не завершился (потерянный release): фиксируем
+            # его в истории до нового захвата.
+            self._finish_drag()
+        self._buttons_seen = False
         # 1) Кончик стрелки: клик рядом с остриём имеет приоритет над текстом.
         if getattr(self.ann, 'arrow_patch', None) is not None:
             tip = self._tip_display()
@@ -401,6 +409,14 @@ class _Draggable:
     def _on_motion(self, event):
         if _selection_suppress[0]:
             return  # идёт групповое перемещение/масштабирование выделения
+        buttons = getattr(event, 'buttons', None)
+        if buttons:
+            self._buttons_seen = True
+        elif self.press is not None and self._buttons_seen:
+            # release потерялся (кнопку отпустили вне канваса): иначе
+            # подпись продолжала бы ехать за курсором до следующего клика.
+            self._finish_drag()
+            return
         if self.press is None or event.x is None or event.y is None:
             return
         if self.press[0] == 'tip':
@@ -423,14 +439,19 @@ class _Draggable:
         self.ann.set_position((x0 + xd - xp, y0 + yd - yp))
         self.ann.figure.canvas.draw_idle()
 
-    def _on_release(self, event):
+    def _finish_drag(self):
         # Завершилась операция drag: действие попадает в историю undo/redo
         # целиком (промежуточные motion не дробятся). Если состояния не
         # изменилось (клик без движения), push ничего не запишет.
+        # Зовётся и из _on_release, и из _on_motion при потерянном release.
         if self._hist_before is not None:
             _editor_history.push([(self.ann, self._hist_before)])
             self._hist_before = None
         self.press = None
+        self._buttons_seen = False
+
+    def _on_release(self, event):
+        self._finish_drag()
 
     def disconnect(self):
         for cid in self.cids:
@@ -869,6 +890,10 @@ class _SelectionController:
         # контроллер (масштабирование, групповое и одиночное перемещение
         # врезки).
         self._hist_before = None
+        # Видели ли в текущем drag'е motion с непустым event.buttons —
+        # признак, что бэкенд сообщает состояние кнопок и пустой набор
+        # означает «кнопку отпустили» (потерянный button_release).
+        self._drag_buttons_seen = False
         # метка для тестов (и для очистки рамок из fig.artists)
         self._pycasso_frame_tag = '_pycasso_selection'
 
@@ -1130,7 +1155,12 @@ class _SelectionController:
     def _on_press(self, event):
         if event.x is None or event.y is None or event.button != 1:
             return
+        if self.model.mode != 'idle':
+            # Предыдущий drag не завершился (потерянный release): сначала
+            # фиксируем его в истории, потом начинаем новое нажатие.
+            self._finish_drag()
         self._hist_before = None
+        self._drag_buttons_seen = False
         self._sync_all()
         h = self.model.handle_at(event.x, event.y)
         if h is not None:
@@ -1177,6 +1207,19 @@ class _SelectionController:
         if event.x is None or event.y is None:
             return
         m = self.model
+        # event.buttons у motion-события — набор реально нажатых кнопок.
+        # Синтетика и бэкенды без этой информации присылают пустой frozenset,
+        # поэтому пустой набор считается «кнопку отпустили» только после
+        # того, как в этом drag'е уже видели непустой (реальный GUI).
+        buttons = getattr(event, 'buttons', None)
+        if buttons:
+            self._drag_buttons_seen = True
+        elif m.mode != 'idle' and self._drag_buttons_seen:
+            # Кнопку отпустили вне канваса и button_release_event не дошёл.
+            # Завершаем действие, НЕ применяя эту дельту (иначе объект
+            # прыгнет в точку возврата курсора).
+            self._finish_drag()
+            return
         if m.mode == 'scaling':
             m.pointer_move(event.x, event.y)
             if m.last and m.last.get('what') == 'scale':
@@ -1202,18 +1245,31 @@ class _SelectionController:
             self._refresh_frames()
             self.fig.canvas.draw_idle()
 
-    def _on_release(self, event):
+    def _finish_drag(self):
+        """Завершает перенос/масштабирование: снимает режим модели, пишет
+        одно действие в историю undo/redo и отпускает _Draggable.
+
+        Нужен и при обычном button_release, и когда release не дошёл:
+        если кнопку отпустили вне канваса/окна, GUI может не прислать
+        button_release_event, а следующие motion-события приходят уже с
+        пустым event.buttons. Тогда без принудительного завершения объект
+        «прилипает» к курсору (жалоба: врезка едет за мышью и после
+        отпускания, клик её не отпускает)."""
         if self.model.mode != 'idle':
             self.model.pointer_up()
             self._sync_all()
             self._refresh_frames()
             self.fig.canvas.draw_idle()
+        self._drag_buttons_seen = False
         # Завершилась операция контроллера (масштаб/групповое перемещение):
         # одно действие в историю undo/redo (мультивыделение — одно действие).
         if self._hist_before is not None:
             _editor_history.push(self._hist_before)
             self._hist_before = None
         _selection_suppress[0] = False
+
+    def _on_release(self, event):
+        self._finish_drag()
 
     def _on_draw(self, event):
         # Рамки следуют за bbox артистов даже когда их двигал обычный
