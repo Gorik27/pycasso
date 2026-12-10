@@ -475,6 +475,7 @@ class _Draggable:
 # ---------------------------------------------------------------------------
 
 _SEL_MIN_SIZE = 18.0      # минимальный размер объекта при сжатии, px
+_SEL_MIN_SCALE = 0.05     # нижняя граница общего коэффициента сжатия
 _SEL_PAD = 6.0            # выступ рамки за bbox, px
 _SEL_HANDLE_GRAB = 8.0    # радиус захвата углового маркера, px
 _SEL_DRAG_THRESHOLD = 3.0 # порог начала перемещения, px
@@ -675,15 +676,24 @@ class _SelectionModel:
         self.objects = {}    # oid -> геометрия
         self.order = []      # oid в z-порядке (последний — верхний)
         self.selection = []  # oid в порядке выделения
-        self.mode = 'idle'   # idle | moving | scaling
+        self.mode = 'idle'   # idle | moving | scaling | inset-resize
         self.drag_start = None        # {'x','y'} точка нажатия
         self.move_snapshot = None     # {'items': {oid: {'px','py'}}}
         self.scale_snapshot = None
+        self.inset_snapshot = None    # свободный ресайз одной врезки
         self.last = None              # последнее событие модели
 
-    def set_geometry(self, oid, x, y, w, h, px, py, kind='text'):
-        self.objects[oid] = {'x': x, 'y': y, 'w': w, 'h': h, 'px': px,
-                             'py': py, 'kind': kind}
+    def set_geometry(self, oid, x, y, w, h, px, py, kind='text',
+                     min_w=None, min_h=None):
+        self.objects[oid] = {
+            'x': x, 'y': y, 'w': w, 'h': h, 'px': px, 'py': py,
+            'kind': kind,
+            # Минимум размера в пикселях: у подписей — _SEL_MIN_SIZE, у
+            # врезок — 5% родительских осей (тикет inset-axes 03). Модель
+            # остаётся чистой арифметикой — значения передаёт контроллер.
+            'min_w': _SEL_MIN_SIZE if min_w is None else min_w,
+            'min_h': _SEL_MIN_SIZE if min_h is None else min_h,
+        }
         if oid not in self.order:
             self.order.append(oid)
 
@@ -724,15 +734,13 @@ class _SelectionModel:
 
         Маркеры рисуются в углах РАМКИ (bbox + выступ _SEL_PAD), поэтому
         и захват считается от тех же точек — за нарисованный квадрат
-        можно потянуть ровно там, где он нарисован.
-
-        У врезок в этом тикете маркеров нет (ресайз — тикет 03), поэтому
-        масштабирование начинается только с текстовых объектов.
+        можно потянуть ровно там, где он нарисован. Маркеры есть и у
+        подписей, и у врезок (тикет inset-axes 03): одиночная врезка
+        масштабируется свободно, остальные случаи — групповым
+        пропорциональным коэффициентом.
         """
         for oid in self.selection:
             o = self.objects[oid]
-            if o.get('kind', 'text') != 'text':
-                continue
             for name, (cx, cy) in self._corners(self._padded(o)).items():
                 if ((px - cx) ** 2 + (py - cy) ** 2) <= _SEL_HANDLE_GRAB ** 2:
                     return (oid, name)
@@ -821,11 +829,61 @@ class _SelectionModel:
                 o = self.objects[oid]
                 o['x'] = s['anchor'][0] + (s['x'] - s['anchor'][0]) * f
                 o['y'] = s['anchor'][1] + (s['y'] - s['anchor'][1]) * f
-                o['w'] = max(_SEL_MIN_SIZE, s['w'] * f)
-                o['h'] = max(_SEL_MIN_SIZE, s['h'] * f)
+                o['w'] = max(s.get('min_w', _SEL_MIN_SIZE), s['w'] * f)
+                o['h'] = max(s.get('min_h', _SEL_MIN_SIZE), s['h'] * f)
                 o['px'] = s['anchor'][0] + (s['px'] - s['anchor'][0]) * f
                 o['py'] = s['anchor'][1] + (s['py'] - s['anchor'][1]) * f
             self.last = {'what': 'scale', 'factor': f}
+        elif self.mode == 'inset-resize':
+            # Свободный ресайз ОДНОЙ врезки: тянутый угол следует за
+            # курсором, противоположный неподвижен, ширина и высота
+            # меняются независимо. Shift — один общий коэффициент
+            # f = max(fx, fy, f_min), как у подписей; переворот запрещён —
+            # при пересечении якоря сторона упирается в минимум.
+            #
+            # Работаем дельтой от точки нажатия, а не абсолютной позицией
+            # курсора: маркер нарисован в углу РАМКИ (+_SEL_PAD за bbox),
+            # и абсолютная привязка дала бы скачок на _SEL_PAD в первом же
+            # motion.
+            snap = self.inset_snapshot
+            o = self.objects[snap['oid']]
+            x0, y0, w0, h0 = snap['rect']
+            ax, ay = snap['anchor']
+            start_x, start_y = snap['start']
+            dx = px - start_x
+            dy = py - start_y
+            # 'e'/'w' — правая/левая сторона, 's'/'n' — верхняя/нижняя по
+            # display-y (у модели, как и у bbox, 'n' — меньший y).
+            w_raw = (w0 + dx) if ('e' in snap['corner']) else (w0 - dx)
+            h_raw = (h0 + dy) if ('s' in snap['corner']) else (h0 - dy)
+            if snap['proportional']:
+                # Отрицательную сторону НЕ берём по модулю: иначе, переведя
+                # курсор за неподвижный угол, врезка «перескочила» бы на
+                # другую сторону и начала расти — это и есть переворот,
+                # запрещённый тикетом. Пересечённая сторона считается
+                # нулевой и упирается в минимум через f_min.
+                fx = (w_raw / w0) if (w_raw > 0 and w0 > 1e-6) else 0.0
+                fy = (h_raw / h0) if (h_raw > 0 and h0 > 1e-6) else 0.0
+                # минимум по каждой стороне — через общий коэффициент,
+                # иначе пропорции ломались бы на границе 5% осей. Базовая
+                # доля текущего размера (_SEL_MIN_SCALE) сюда НЕ входит:
+                # у врезки минимум задан в долях родительских осей, а не
+                # в процентах от её же текущего размера.
+                f_min = 0.0
+                if w0 > 1e-6:
+                    f_min = max(f_min, snap['min_w'] / w0)
+                if h0 > 1e-6:
+                    f_min = max(f_min, snap['min_h'] / h0)
+                f = max(fx, fy, f_min)
+                w, h = w0 * f, h0 * f
+            else:
+                w, h = max(w_raw, snap['min_w']), max(h_raw, snap['min_h'])
+            o['w'], o['h'] = w, h
+            # неподвижен угол, противоположный тянемому
+            o['x'] = ax if ('e' in snap['corner']) else ax - w
+            o['y'] = (ay - h) if ('n' in snap['corner']) else ay
+            o['px'], o['py'] = o['x'], o['y']
+            self.last = {'what': 'inset-resize'}
 
     def begin_scale(self, target_oid, corner, px, py):
         # масштабируются ВСЕ выделенные одним коэффициентом, каждый —
@@ -835,16 +893,27 @@ class _SelectionModel:
         b_opposite = self._corners(b)[self._OPPOSITE[corner]]
         group_anchor = {'x': b_opposite[0], 'y': b_opposite[1]}
         items = {}
-        f_min = 0.05
+        f_min = 0.0
+        has_inset = False
         for oid in self.selection:
             o = self.objects[oid]
+            has_inset = has_inset or o.get('kind') == 'inset'
             anchor = self._corners(o)[self._OPPOSITE[corner]]
+            min_w = o.get('min_w', _SEL_MIN_SIZE)
+            min_h = o.get('min_h', _SEL_MIN_SIZE)
             if o['w'] > 1e-6:
-                f_min = max(f_min, _SEL_MIN_SIZE / o['w'])
+                f_min = max(f_min, min_w / o['w'])
             if o['h'] > 1e-6:
-                f_min = max(f_min, _SEL_MIN_SIZE / o['h'])
+                f_min = max(f_min, min_h / o['h'])
             items[oid] = {'x': o['x'], 'y': o['y'], 'w': o['w'], 'h': o['h'],
-                          'px': o['px'], 'py': o['py'], 'anchor': anchor}
+                          'px': o['px'], 'py': o['py'], 'anchor': anchor,
+                          'min_w': min_w, 'min_h': min_h}
+        if not has_inset:
+            # Прежний запас для подписей: не сжимать меньше 5% текущего
+            # размера даже если 18 px по метрикам ещё не достигнуты. Для
+            # врезок он не применяется — их минимум считается от осей,
+            # иначе врезка шире осей не смогла бы дойти до 5% осей.
+            f_min = max(f_min, _SEL_MIN_SCALE)
         self.mode = 'scaling'
         self.scale_snapshot = {'corner': corner,
                                'group_anchor': group_anchor,
@@ -853,6 +922,33 @@ class _SelectionModel:
                                'items': items}
         self.last = {'what': 'begin-scale', 'from': target_oid, 'corner': corner}
 
+    def begin_inset_resize(self, oid, corner, px, py, proportional=False):
+        """Свободный ресайз ОДНОЙ врезки за угловой маркер.
+
+        В отличие от группового масштабирования подписей, тянется сам
+        угол: ширина и высота меняются независимо, неподвижен
+        противоположный угол. proportional=True (Shift) сохраняет
+        исходное соотношение сторон одним коэффициентом
+        f = max(fx, fy, f_min); при пересечении якоря сторона считается
+        нулевой и размер упирается в минимум (5% родительских осей по
+        каждой стороне — min_w/min_h приходят из контроллера в пикселях).
+        """
+        o = self.objects[oid]
+        self.mode = 'inset-resize'
+        self.inset_snapshot = {
+            'oid': oid,
+            'corner': corner,
+            'anchor': self._corners(o)[self._OPPOSITE[corner]],
+            'rect': (o['x'], o['y'], o['w'], o['h']),
+            'start': (float(px), float(py)),
+            'min_w': o.get('min_w', _SEL_MIN_SIZE),
+            'min_h': o.get('min_h', _SEL_MIN_SIZE),
+            'proportional': bool(proportional),
+        }
+        self.last = {'what': 'begin-inset-resize', 'id': oid,
+                     'corner': corner,
+                     'proportional': bool(proportional)}
+
     def pointer_up(self):
         if self.mode != 'idle':
             self.last = {'what': 'end-' + self.mode}
@@ -860,6 +956,7 @@ class _SelectionModel:
         self.drag_start = None
         self.move_snapshot = None
         self.scale_snapshot = None
+        self.inset_snapshot = None
 
 
 class _SelectionController:
@@ -1005,10 +1102,23 @@ class _SelectionController:
         for oid, axins in self.insets.items():
             try:
                 bb = self._inset_rect_px(axins)
-                self.model.set_geometry(oid, bb[0], bb[1], bb[2], bb[3],
-                                        bb[0], bb[1], kind='inset')
+                # Минимум 5% родительских осей (тикет inset-axes 03) — в
+                # пикселях канваса: оси могут быть не квадратными, поэтому
+                # по каждой стороне свой минимум.
+                ax_w, ax_h = self._axes_px(axins._pycasso_parent)
+                self.model.set_geometry(
+                    oid, bb[0], bb[1], bb[2], bb[3], bb[0], bb[1],
+                    kind='inset',
+                    min_w=_INSET_MIN_SIZE * ax_w,
+                    min_h=_INSET_MIN_SIZE * ax_h)
             except Exception:
                 continue
+
+    def _axes_px(self, ax):
+        """Размер осей на канвасе в пикселях: (ширина, высота)."""
+        x0, y0 = ax.transAxes.transform((0.0, 0.0))
+        x1, y1 = ax.transAxes.transform((1.0, 1.0))
+        return float(abs(x1 - x0)), float(abs(y1 - y0))
 
     def _set_pos_px(self, art, target_px):
         """Пиксели канваса -> позиция артиста через ЕГО обратную
@@ -1028,6 +1138,22 @@ class _SelectionController:
     def _is_ctrl(event):
         key = getattr(event, 'key', None)
         return bool(key) and 'control' in str(key)
+
+    @staticmethod
+    def _is_shift(event):
+        """Shift в событии мыши.
+
+        В matplotlib >= 3.10 у MouseEvent есть ``modifiers`` — frozenset
+        реально зажатых модификаторов; на старых версиях остаётся
+        ``key`` (последнее клавиатурное событие).
+        """
+        mods = getattr(event, 'modifiers', None)
+        if mods:
+            if isinstance(mods, str):
+                return 'shift' in mods.lower()
+            return any(str(m).lower() == 'shift' for m in mods)
+        key = getattr(event, 'key', None)
+        return bool(key) and 'shift' in str(key).lower()
 
     def _tip_priority(self, oid, event):
         """Клик у острия стрелки выделенного объекта: пусть его обработает
@@ -1116,14 +1242,17 @@ class _SelectionController:
     def _selection_has_inset(self):
         return any(oid in self.insets for oid in self.model.selection)
 
-    def _select_inset(self, oid, px, py):
-        """Одиночное выделение врезки: мультивыделения с врезками в этом
-        тикете нет (Ctrl+клик, групповой перенос — тикет 03)."""
+    def _select_inset(self, oid, px, py, ctrl=False):
+        """Выделение врезки; Ctrl+клик добавляет/убирает её из выделения
+        наравне с подписями (тикет inset-axes 03)."""
         # Выделение/подготовку переноса делает модель — не дублируем её
         # состояние вручную.
-        self.model.pointer_down(px, py, False, hit=oid)
-        # Перемещение врезки ведёт контроллер, а не _Draggable.
-        _selection_suppress[0] = True
+        self.model.pointer_down(px, py, ctrl, hit=oid)
+        # Перемещение врезки ведёт контроллер, а не _Draggable. Если
+        # Ctrl+клик оставил в выделении одну подпись — обычный drag
+        # подписи не подавляем.
+        _selection_suppress[0] = (self._selection_has_inset()
+                                  or len(self.model.selection) > 1)
         self._hist_snapshot()
 
     def _press_text(self, hit, event):
@@ -1164,7 +1293,18 @@ class _SelectionController:
         self._sync_all()
         h = self.model.handle_at(event.x, event.y)
         if h is not None:
-            self.model.begin_scale(h[0], h[1], event.x, event.y)
+            oid_h, corner = h
+            if oid_h in self.insets and self.model.selection == [oid_h]:
+                # Одиночная врезка: свободный ресайз (Shift — с сохранением
+                # пропорций), тянется сам угол (тикет inset-axes 03).
+                self.model.begin_inset_resize(
+                    oid_h, corner, event.x, event.y,
+                    proportional=self._is_shift(event))
+            else:
+                # Подписи (и группы) — прежний пропорциональный масштаб от
+                # общей рамки; врезка в группе масштабируется тем же
+                # коэффициентом (тикет inset-axes 03).
+                self.model.begin_scale(oid_h, corner, event.x, event.y)
             self._scale_f_prev = 1.0
             self._hist_snapshot()  # масштабирование — действие контроллера
             _selection_suppress[0] = True
@@ -1192,7 +1332,8 @@ class _SelectionController:
             if text_priority:
                 handled = self._press_text(hit, event)
             elif inset_hit is not None:
-                self._select_inset(inset_hit, event.x, event.y)
+                self._select_inset(inset_hit, event.x, event.y,
+                                   self._is_ctrl(event))
                 handled = True
             else:
                 handled = self._press_text(hit, event)
@@ -1224,6 +1365,14 @@ class _SelectionController:
             m.pointer_move(event.x, event.y)
             if m.last and m.last.get('what') == 'scale':
                 self._apply_scale(m.last['factor'])
+            self._refresh_frames()
+            self.fig.canvas.draw_idle()
+            return
+        if m.mode == 'inset-resize':
+            m.pointer_move(event.x, event.y)
+            snap = m.inset_snapshot
+            if snap is not None:
+                self._apply_inset_rect(snap['oid'])
             self._refresh_frames()
             self.fig.canvas.draw_idle()
             return
@@ -1299,8 +1448,8 @@ class _SelectionController:
 
     def _move_inset_px(self, axins, x_px, y_px):
         """Перенос врезки: левый нижний угол в пикселях -> доли
-        родительских осей; прямоугольник применяется сразу, размер
-        (w/h) не меняется — ресайз в тикете 03."""
+        родительских осей; прямоугольник применяется сразу, при переносе
+        размер (w/h) не меняется — его меняют угловые маркеры (§20)."""
         try:
             parent = axins._pycasso_parent
             fx, fy = parent.transAxes.inverted().transform(
@@ -1321,9 +1470,17 @@ class _SelectionController:
         self._scale_f_prev = f
         snap = self.model.scale_snapshot or {}
         for oid in self.model.selection:
-            art = self.arts.get(oid)
             o = self.model.objects.get(oid)
-            if art is None or o is None:
+            if o is None:
+                continue
+            if oid in self.insets:
+                # Врезка в группе масштабируется ТЕМ ЖЕ коэффициентом:
+                # модель уже пересчитала её прямоугольник вокруг её
+                # собственного противоположного угла (тикет inset-axes 03).
+                self._apply_inset_rect(oid)
+                continue
+            art = self.arts.get(oid)
+            if art is None:
                 continue
             self._set_pos_px(art, (o['px'], o['py']))
             try:
@@ -1360,6 +1517,36 @@ class _SelectionController:
             except Exception:
                 pass
 
+    def _apply_inset_rect(self, oid):
+        """Применить прямоугольник врезки из модели (пиксели) к живым осям.
+
+        Модель хранит геометрию в пикселях канваса; в доли РОДИТЕЛЬСКИХ
+        осей её переводит обратная трансформация parent.transAxes — тот же
+        приём, что у переноса. Минимум 0.05 страхует от нулевого
+        прямоугольника, если модель окажется на границе.
+        """
+        axins = self.insets.get(oid)
+        o = self.model.objects.get(oid)
+        if axins is None or o is None:
+            return
+        try:
+            parent = axins._pycasso_parent
+            inv = parent.transAxes.inverted()
+            x0, y0 = inv.transform((o['x'], o['y']))
+            x1, y1 = inv.transform((o['x'] + o['w'], o['y'] + o['h']))
+            fx0, fx1 = sorted((float(x0), float(x1)))
+            fy0, fy1 = sorted((float(y0), float(y1)))
+            _apply_inset_bounds(
+                axins,
+                (fx0, fy0,
+                 max(fx1 - fx0, _INSET_MIN_SIZE),
+                 max(fy1 - fy0, _INSET_MIN_SIZE)))
+        except Exception as exc:
+            # motion приходит на каждый пиксель — предупреждаем один раз.
+            if not getattr(self, '_inset_resize_warned', False):
+                self._inset_resize_warned = True
+                print(f"[pycasso] Не удалось изменить размер врезки: {exc}")
+
     # ------ рамки выделения (временные artists) ------
 
     def _frames_visible(self):
@@ -1390,16 +1577,14 @@ class _SelectionController:
                 continue
             fr = self.frames.get(oid)
             if fr is None:
-                # У врезки в этом тикете только рамка, без угловых маркеров:
-                # ресайз — тикет 03.
-                fr = self._make_frames(with_handles=oid not in self.insets)
+                # Маркеры есть у всех объектов, включая врезки: ресайз
+                # врезки углами — тикет inset-axes 03.
+                fr = self._make_frames()
                 self.frames[oid] = fr
             x, y, w, h = bb
             fr['rect'].set_bounds(x - _SEL_PAD, y - _SEL_PAD,
                                   w + 2 * _SEL_PAD,
                                   h + 2 * _SEL_PAD)
-            if not fr['handles']:
-                continue
             corners = {'nw': (x - _SEL_PAD, y - _SEL_PAD),
                        'ne': (x + w + _SEL_PAD, y - _SEL_PAD),
                        'sw': (x - _SEL_PAD, y + h + _SEL_PAD),
@@ -1409,7 +1594,7 @@ class _SelectionController:
                     cx - _SEL_HANDLE_SIZE / 2, cy - _SEL_HANDLE_SIZE / 2,
                     _SEL_HANDLE_SIZE, _SEL_HANDLE_SIZE)
 
-    def _make_frames(self, with_handles=True):
+    def _make_frames(self):
         tr = self._mtrans.IdentityTransform()
         rect = self._Rect((0, 0), 1, 1, fill=False,
                           edgecolor=_SEL_COLOR, linewidth=1,
@@ -1418,15 +1603,14 @@ class _SelectionController:
         rect._pycasso_frame = True
         self.fig.add_artist(rect)
         handles = {}
-        if with_handles:
-            for name in ('nw', 'ne', 'sw', 'se'):
-                hp = self._Rect((0, 0), 1, 1, facecolor='white',
-                                edgecolor=_SEL_COLOR, linewidth=1.5,
-                                transform=tr, clip_on=False, zorder=1e6 + 1,
-                                visible=False)
-                hp._pycasso_frame = True
-                self.fig.add_artist(hp)
-                handles[name] = hp
+        for name in ('nw', 'ne', 'sw', 'se'):
+            hp = self._Rect((0, 0), 1, 1, facecolor='white',
+                            edgecolor=_SEL_COLOR, linewidth=1.5,
+                            transform=tr, clip_on=False, zorder=1e6 + 1,
+                            visible=False)
+            hp._pycasso_frame = True
+            self.fig.add_artist(hp)
+            handles[name] = hp
         return {'rect': rect, 'handles': handles}
 
     def disconnect(self):
@@ -2012,8 +2196,10 @@ def _enable_drag_and_save():
           "стрелок — рядом с остриём) или врезку — за её тело. Enter — "
           "сохранить и выйти, "
           "Esc/крестик — отмена без сохранения. Клик выделяет объект "
-          "рамкой, тяните за угловые квадраты — пропорциональное "
-          "растягивание; Ctrl+клик — мультивыделение. "
+          "рамкой; угловые квадраты — размер (у подписи — "
+          "пропорционально, у врезки — свободно, Shift — "
+          "пропорционально; минимум 5% осей); Ctrl+клик — "
+          "мультивыделение. "
           "Ctrl+Z/Ctrl+Y — отмена/повтор последнего действия.")
 
 
@@ -2899,7 +3085,9 @@ def _run_bare_editor():
 
     print("[pycasso] Редактор: перетащите подписи (и кончики стрелок) или "
           "врезку — за её тело; "
-          "выделение рамкой, Ctrl+клик — мультивыделение. "
+          "выделение рамкой, угловые квадраты — размер (у врезки — "
+          "свободно, Shift — пропорционально; минимум 5% осей), "
+          "Ctrl+клик — мультивыделение. "
           "Enter — сохранить и выйти, Esc/крестик — отмена без сохранения.")
 
     # История действий и Ctrl+Z / Ctrl+Y (тикет 01 keyboard-history).

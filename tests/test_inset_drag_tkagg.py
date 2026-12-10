@@ -1,9 +1,10 @@
-"""Тест 24 (тикет inset-axes 02): перенос врезки в pyplot-ветке на
-интерактивном backend'е (TkAgg). Синтетика mpl-событий по canvas
-живого окна, клавиша — реальным event_generate по Toplevel.
+"""Тест 24 (тикеты inset-axes 02, 03): перенос и ресайз врезки в
+pyplot-ветке на интерактивном backend'е (TkAgg). Синтетика mpl-событий
+по canvas живого окна, клавиша — реальным event_generate по Toplevel.
 
-Раунд A: Enter — сохранение: offset врезки в json не нулевой.
-Раунд B: Esc — отмена: прямоугольник врезки возвращён, json нет.
+Раунд A: Enter — сохранение: offset и size_scale врезки в json.
+Раунд B: Esc — отмена: прямоугольник врезки (позиция и размер) возвращён,
+json нет.
 """
 import os
 import sys
@@ -21,8 +22,16 @@ _ORIG_SAVE = pycasso._save_positions
 pycasso._save_positions = lambda: (SAVE_CALLS.append(1), _ORIG_SAVE())[1]
 
 
+def rect_px(axins):
+    parent = axins._pycasso_parent
+    b = axins._pycasso_bounds
+    x0, y0 = parent.transAxes.transform((b[0], b[1]))
+    x1, y1 = parent.transAxes.transform((b[0] + b[2], b[1] + b[3]))
+    return (min(x0, x1), min(y0, y1), abs(x1 - x0), abs(y1 - y0))
+
+
 def drag_inset(fig, axins, dx=20, dy=12):
-    """Перенос врезки синтетическими canvas-событиями."""
+    """Перенос и ресайз врезки синтетическими canvas-событиями."""
     fig.canvas.draw()
     ax = axins._pycasso_parent
     b = axins._pycasso_bounds
@@ -34,6 +43,16 @@ def drag_inset(fig, axins, dx=20, dy=12):
                                  ev('motion_notify_event', x + dx, y + dy))
     fig.canvas.callbacks.process('button_release_event',
                                  ev('button_release_event', x + dx, y + dy))
+    # врезка выделена — ресайз за правый-верхний по display маркер
+    fig.canvas.draw()
+    r = rect_px(axins)
+    hx, hy = r[0] + r[2] + 6.0, r[1] + r[3] + 6.0   # _SEL_PAD
+    fig.canvas.callbacks.process('button_press_event',
+                                 ev('button_press_event', hx, hy))
+    fig.canvas.callbacks.process('motion_notify_event',
+                                 ev('motion_notify_event', hx + 25, hy + 15))
+    fig.canvas.callbacks.process('button_release_event',
+                                 ev('button_release_event', hx + 25, hy + 15))
 
 
 def round_editor(name, key, do_drag):
@@ -73,10 +92,12 @@ assert SAVE_CALLS == [1], f'Enter: сохранений {len(SAVE_CALLS)}, ож�
 data = json.load(open('t24a.json', encoding='utf-8'))
 assert 'zoom' in data['insets'], sorted(data['insets'])
 raw = data['insets']['zoom']
-assert 'size_scale' not in raw, raw
 off = raw['offset']
 assert abs(off[0]) > 1e-6 and abs(off[1]) > 1e-6, \
     f'drag не попал в offset: {off}'
+sc = raw.get('size_scale')
+assert sc is not None and abs(sc[0] - 1) > 1e-3 \
+    and abs(sc[1] - 1) > 1e-3, f'ресайз не попал в size_scale: {sc}'
 assert not [p for p in fig.artists if getattr(p, '_pycasso_frame', False)], \
     'рамки остались в fig.artists после закрытия'
 print('ok A: Enter — offset врезки =', off)
@@ -93,5 +114,6 @@ assert not [p for p in fig.artists if getattr(p, '_pycasso_frame', False)], \
 print('ok B: Esc — прямоугольник восстановлен, json нет')
 plt.close(fig)
 
-print('TEST24 OK: pyplot-окно (TkAgg) — врезку можно тянуть, Enter сохраняет, '
+print('TEST24 OK: pyplot-окно (TkAgg) — врезку можно тянуть и '
+      'масштабировать маркерами, Enter сохраняет offset/size_scale, '
       'Esc откатывает')

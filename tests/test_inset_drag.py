@@ -200,7 +200,9 @@ assert ctl.model.selection == [oid_zoom], \
     f'нажатие внутри врезки не выделило её: {ctl.model.selection}'
 fr = ctl.frames.get(oid_zoom)
 assert fr is not None and fr['rect'].get_visible(), 'рамка врезки не появилась'
-assert fr['handles'] == {}, 'у врезки в этом тикете не должно быть маркеров'
+assert len(fr['handles']) == 4, 'у врезки должно быть четыре угловых маркера'
+assert all(h.get_visible() for h in fr['handles'].values()), \
+    'угловые маркеры врезки не видны'
 send(canvas, 'motion_notify_event', px + 20, py + 10)
 send(canvas, 'button_release_event', px + 20, py + 10)
 b1 = bounds(zoom)

@@ -67,6 +67,7 @@ def _build_plan():
         ('test_json_size_persistence.py', True),
         ('test_inset_axes_api.py', True),
         ('test_inset_drag.py', True),
+        ('test_inset_resize.py', True),
         ('test_undo_redo.py', True),
         # --- нужен Tk (окно редактора/TkAgg; тесты закрывают его сами) ---
         ('test_bare_editor_geom.py', tk or no_tk),
